@@ -5,9 +5,12 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
 
+from app.core.exceptions import SentinelException
+from app.db.session import get_db
 from app.kali_bridge import (
     build_kali_command,
     check_catalog_tools_on_kali,
@@ -17,6 +20,12 @@ from app.kali_bridge import (
     run_tool_on_kali,
     verify_all_kali_tools,
 )
+from app.models.db.asset import AuthorizedAsset
+from app.models.db.scan import ScanJob
+from app.services.asset_service import check_target_authorization
+from app.services.audit_service import record_audit_event
+from app.services.path_finder_service import validate_target_ssrf_safety
+from app.services.path_finder_state import state_store
 
 logger = logging.getLogger("sentinel.kali")
 router = APIRouter()
@@ -30,6 +39,10 @@ class KaliScanRequest(BaseModel):
 
 class KaliVerifyAllRequest(BaseModel):
     flag: str = Field("-h", description="CLI flag (e.g. -h) to verify all cataloged tools")
+
+
+class FullPipelineScanRequest(BaseModel):
+    target: str = Field(..., description="Authorized target URL, hostname, or IP")
 
 
 class KaliScanResult(BaseModel):
@@ -252,3 +265,116 @@ def verify_all_tools_endpoint(request: KaliVerifyAllRequest):
         timestamp=datetime.now(timezone.utc).isoformat(),
         tool_available=res["tool_available"],
     )
+
+
+@router.post("/full-pipeline-scan")
+async def start_full_owasp_pipeline_scan(
+    request: FullPipelineScanRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    """Validate SSRF & ScopeGrant clearance, create a ScanJob, and launch the 76-tool OWASP pipeline."""
+    target = request.target.strip()
+    if not target:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Target URL, hostname, or IP is required.",
+        )
+
+    # 1. SSRF Safety Guard
+    try:
+        validate_target_ssrf_safety(target)
+    except SentinelException as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error": "SSRF Protection Blocked", "code": exc.code, "message": exc.message},
+        ) from exc
+
+    # 2. ScopeGrant & AuthorizedAsset Verification
+    clearance = check_target_authorization(db=db, target=target)
+    if not clearance.is_authorized or not clearance.asset_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "Unauthorized Target",
+                "code": clearance.status,
+                "message": clearance.reason,
+            },
+        )
+
+    asset = db.get(AuthorizedAsset, clearance.asset_id)
+    if not asset or not asset.scope_grant:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Authorized asset or linked scope grant not found.",
+        )
+    scope = asset.scope_grant
+
+    # 3. Create ScanJob record with PENDING status
+    from app.services.pipeline import TOOL_COMMANDS
+
+    scan = ScanJob(
+        target_id=asset.id,
+        scope_grant_id=scope.id,
+        status="PENDING",
+        total_checks=len(TOOL_COMMANDS),
+        scan_metadata={
+            "pipeline": "full-76-tool-owasp",
+            "target_input": target,
+            "scope_code": scope.scope_code,
+            "tools_completed": 0,
+            "total_tools": len(TOOL_COMMANDS),
+            "current_tool": "queued",
+        },
+    )
+    db.add(scan)
+    db.commit()
+    db.refresh(scan)
+
+    record_audit_event(
+        db=db,
+        event_type="FULL_PIPELINE_SCAN_STARTED",
+        actor=scope.authorized_by,
+        target_id=asset.id,
+        scope_id=scope.id,
+        description=f"Full 76-Tool OWASP Pipeline started for '{target}' (Scan ID: {scan.id}).",
+        metadata={"scan_id": scan.id, "target": target},
+    )
+
+    # 4. Dispatch to Celery worker (or graceful async BackgroundTasks fallback if Redis is offline)
+    from app.worker.tasks import execute_full_pipeline_and_persist, run_full_pipeline_task
+
+    if state_store.is_redis_available():
+        try:
+            run_full_pipeline_task.delay(target, scan.id)
+        except Exception as exc:
+            logger.warning("Celery dispatch failed (%s); falling back to FastAPI background task.", exc)
+            background_tasks.add_task(execute_full_pipeline_and_persist, target, scan.id)
+    else:
+        background_tasks.add_task(execute_full_pipeline_and_persist, target, scan.id)
+
+    return {"message": "Pipeline started", "scan_id": scan.id}
+
+
+@router.get("/full-pipeline-scan/{scan_id}")
+def get_full_owasp_pipeline_status(
+    scan_id: str,
+    db: Session = Depends(get_db),
+):
+    """Return live progress and completion status for a Full 76-Tool OWASP Pipeline scan."""
+    scan = db.get(ScanJob, scan_id)
+    if not scan:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Scan '{scan_id}' not found.",
+        )
+    meta = scan.scan_metadata or {}
+    return {
+        "scan_id": scan.id,
+        "status": scan.status,
+        "total_tools": int(meta.get("total_tools") or scan.total_checks or 76),
+        "completed_tools": int(meta.get("tools_completed") or 0),
+        "current_tool": str(meta.get("current_tool") or ""),
+        "findings_count": int(meta.get("findings_count") if meta.get("findings_count") is not None else scan.failed_checks),
+        "error_message": scan.error_message,
+    }

@@ -19,6 +19,7 @@ celery_app = Celery(
     include=[
         "app.tasks.scan_tasks",
         "app.tasks.path_finder_tasks",
+        "app.worker.tasks",
     ],
 )
 

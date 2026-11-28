@@ -971,6 +971,38 @@ export const api = {
       backendBaseUrl,
     );
   },
+
+  async runFullOwaspPipeline(
+    target: string,
+    backendBaseUrl?: string,
+  ): Promise<{
+    message: string;
+    scan_id: string;
+  }> {
+    return kaliRequest(
+      '/kali/full-pipeline-scan',
+      {
+        method: 'POST',
+        body: JSON.stringify({ target }),
+      },
+      backendBaseUrl,
+    );
+  },
+
+  async getFullOwaspPipelineStatus(
+    scanId: string,
+    backendBaseUrl?: string,
+  ): Promise<{
+    scan_id: string;
+    status: string;
+    total_tools: number;
+    completed_tools: number;
+    current_tool: string;
+    findings_count: number;
+    error_message: string | null;
+  }> {
+    return kaliRequest(`/kali/full-pipeline-scan/${encodeURIComponent(scanId)}`, {}, backendBaseUrl);
+  },
 };
 
 export const REMOTE_BACKEND_STORAGE_KEY = 'sentinel_remote_backend_url';

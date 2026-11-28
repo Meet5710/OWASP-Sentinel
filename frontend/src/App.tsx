@@ -598,6 +598,7 @@ export function App() {
               <KaliPentesterTab
                 assets={displayAssets}
                 onNavigateToTab={(tab) => setActiveTab(tab)}
+                onRefreshData={loadAllData}
               />
             </div>
 
