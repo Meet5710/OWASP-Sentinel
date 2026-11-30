@@ -120,6 +120,15 @@ RUN apt-get update && \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
+# Official Assetnote DNS wordlist for active Amass subdomain brute-forcing (sanitized & deduplicated)
+RUN set -eu; \
+    mkdir -p /usr/share/wordlists/dns /root/.config/amass; \
+    curl -fsSL -A "Mozilla/5.0" "https://wordlists-cdn.assetnote.io/data/manual/2m-subdomains.txt" -o /tmp/raw_assetnote_dns.txt; \
+    python3 -c 'import os, re; vr=re.compile(r"^[a-z0-9](?:[a-z0-9\-_]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-_]{0,61}[a-z0-9])?)*$"); seen=set(); out=open("/usr/share/wordlists/dns/assetnote-dns.txt","w",encoding="utf-8"); [out.write(w+"\n") for line in open("/tmp/raw_assetnote_dns.txt",encoding="utf-8",errors="ignore") for w in [line.strip().lower().strip(".")] if w and len(w)<=253 and vr.match(w) and not (w in seen or seen.add(w))]; out.close(); os.remove("/tmp/raw_assetnote_dns.txt")'; \
+    if [ -f /root/.config/amass/config.yaml ] && ! grep -q "maximum_dns_queries" /root/.config/amass/config.yaml; then \
+      sed -i 's/^options:/options:\n  maximum_dns_queries: 250/' /root/.config/amass/config.yaml; \
+    fi
+
 # Tools #78-#90 Expansion (13 verified tools: GitHub official releases + isolated uv Python 3.12 envs)
 RUN set -eu; \
     TMP=$(mktemp -d); trap "rm -rf $TMP" EXIT; \
@@ -144,7 +153,8 @@ RUN set -eu; \
     uv tool install --python 3.12 semgrep==1.187.0; \
     uv tool install --python 3.12 schemathesis==4.34.4; \
     uv tool install --python 3.12 inql==4.0.5; \
-    for t in semgrep pysemgrep schemathesis st inql; do \
+    uv tool install --python 3.12 --with "setuptools<81" shodan; \
+    for t in semgrep pysemgrep schemathesis st inql shodan; do \
       [ -e "/root/.local/bin/$t" ] && ln -sf "/root/.local/bin/$t" "/usr/local/bin/$t"; \
     done; \
     git clone --depth 1 https://github.com/swisskyrepo/SSRFmap.git /opt/ssrfmap; \
@@ -156,6 +166,9 @@ RUN set -eu; \
     uv pip install --python /opt/graphql-cop/.venv/bin/python -r /opt/graphql-cop/requirements.txt; \
     printf '#!/bin/sh\ncd /opt/graphql-cop && exec /opt/graphql-cop/.venv/bin/python /opt/graphql-cop/graphql-cop.py "$@"\n' > /usr/local/bin/graphql-cop; \
     chmod +x /usr/local/bin/graphql-cop
+
+COPY amass-post.py /usr/local/bin/amass-post
+RUN sed -i 's/\r$//' /usr/local/bin/amass-post && chmod 0755 /usr/local/bin/amass-post
 
 # Ensure standard Go & pipx tool directories are always on PATH
 ENV PATH="/usr/local/bin:/root/go/bin:/root/.local/bin:${PATH}"

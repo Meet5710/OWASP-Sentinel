@@ -62,8 +62,8 @@ export const CoverageMatrixTab: React.FC = () => {
       setV2Coverage(v2Cov);
       if (v2Tools?.total_tools) {
         setV2ToolCount(v2Tools.total_tools);
-      } else if (v2Cov?.tool_execution_coverage?.total_tools) {
-        setV2ToolCount(v2Cov.tool_execution_coverage.total_tools);
+      } else if (v2Cov?.tool_execution_coverage?.total_catalog_tools) {
+        setV2ToolCount(v2Cov.tool_execution_coverage.total_catalog_tools);
       }
     } catch (err: any) {
       console.error('Failed to load coverage matrix:', err);

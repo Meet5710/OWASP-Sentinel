@@ -106,13 +106,19 @@ def test_legacy_pipeline_completely_decommissioned(client):
             assert node.attr != "gather"
 
 
-def test_registry_77_tool_parity_and_15_phases():
-    """All 77 Kali catalog tools (including XSRFProbe Tool #77) must be present in TOOL_REGISTRY across 15 phases."""
+def test_registry_tool_parity_and_15_phases():
+    """All 90 Kali catalog tools (original 77 + 13 verified tools) must be present in TOOL_REGISTRY across 15 phases."""
     cat_names = {t["name"].lower() for tools in TOOL_CATALOG.values() for t in tools}
     v2_names = {t.name.lower() for t in TOOL_REGISTRY.all_tools}
-    assert len(cat_names) == 77
-    assert len(v2_names) == 77
-    assert "xsrfprobe" in cat_names and "xsrfprobe" in v2_names
+    assert len(cat_names) == 90
+    assert len(v2_names) == 90
+    assert TOOL_REGISTRY.total_tools == 90
+    for expected in (
+        "xsrfprobe", "wapiti", "sslyze", "ssrfmap", "kiterunner", "inql",
+        "graphql-cop", "schemathesis", "semgrep", "gitleaks", "grype",
+        "osv-scanner", "cloudfox", "kubescape",
+    ):
+        assert expected in cat_names and expected in v2_names
     assert cat_names == v2_names
     assert len(PHASE_SPECS) == 15
 
@@ -277,7 +283,7 @@ def test_v2_api_auth_ssrf_and_dispatch(client, db_session):
         # Status endpoint returns V2 telemetry
         r_stat = client.get(f"/api/v1/owasp-v2/scan/{data['scan_id']}")
         assert r_stat.status_code == 200
-        assert r_stat.json()["total_tools"] == 77
+        assert r_stat.json()["total_tools"] == 90
 
         # Scans history endpoint returns enriched persisted scan record
         r_hist = client.get("/api/v1/owasp-v2/scans")
@@ -287,7 +293,7 @@ def test_v2_api_auth_ssrf_and_dispatch(client, db_session):
         row = next(item for item in hist_rows if item["scan_id"] == data["scan_id"])
         assert row["target"] == asset.canonical_url
         assert row["target_id"] == asset.id
-        assert "total_tools" in row and row["total_tools"] == 77
+        assert "total_tools" in row and row["total_tools"] == 90
         assert "current_phase" in row
         assert "waiting_tools" in row
 
@@ -302,7 +308,7 @@ def test_sequential_execution_failure_and_timeout_isolation(db_session):
     asset, scope = _seed_authorized_target(db_session)
     from app.models.db.scan import ScanJob
     from app.models.db.finding import Finding
-    sj = ScanJob(target_id=asset.id, scope_grant_id=scope.id, status="PENDING", total_checks=77)
+    sj = ScanJob(target_id=asset.id, scope_grant_id=scope.id, status="PENDING", total_checks=90)
     db_session.add(sj)
     db_session.flush()
     v2_scan = OWASPv2Scan(
@@ -311,7 +317,7 @@ def test_sequential_execution_failure_and_timeout_isolation(db_session):
         scope_grant_id=scope.id,
         target_input=asset.canonical_url,
         status="PENDING",
-        total_tools=77,
+        total_tools=90,
     )
     db_session.add(v2_scan)
     db_session.commit()
@@ -382,7 +388,7 @@ def test_sequential_execution_failure_and_timeout_isolation(db_session):
     assert res["status"] == "COMPLETED"
     # Verify failed/timeout tools did NOT wipe prior nmap output or nikto partial output
     rows = {r.tool_name: r for r in db_session.query(OWASPv2ToolExecution).filter_by(v2_scan_id=v2_scan.id).all()}
-    assert len(rows) == 77
+    assert len(rows) == 90
     assert rows["nmap"].status == "COMPLETED" and "21/tcp open ftp" in rows["nmap"].stdout
     assert rows["nikto"].status == "TIMEOUT" and rows["nikto"].partial_results_preserved is True
     assert rows["nuclei"].status == "FAILED"
@@ -402,7 +408,7 @@ def test_per_tool_skip_continues_pipeline_and_single_kali_persists(client, db_se
     from app.models.db.scan import ScanJob
 
     asset, scope = _seed_authorized_target(db_session, url="https://skip-test.example.org/", host="skip-test.example.org")
-    sj = ScanJob(target_id=asset.id, scope_grant_id=scope.id, status="PENDING", total_checks=77)
+    sj = ScanJob(target_id=asset.id, scope_grant_id=scope.id, status="PENDING", total_checks=90)
     db_session.add(sj)
     db_session.flush()
     v2_scan = OWASPv2Scan(
@@ -411,7 +417,7 @@ def test_per_tool_skip_continues_pipeline_and_single_kali_persists(client, db_se
         scope_grant_id=scope.id,
         target_input=asset.canonical_url,
         status="PENDING",
-        total_tools=77,
+        total_tools=90,
     )
     db_session.add(v2_scan)
     db_session.commit()
@@ -489,7 +495,7 @@ def test_per_tool_skip_continues_pipeline_and_single_kali_persists(client, db_se
         assert any("80" in u or "skip-test.example.org" in u for u in ev_data["affected_urls"])
         assert len(ev_data["tool_evidence_records"]) >= 1
         assert "80/tcp open http" in ev_data["tool_evidence_records"][0]["stdout"]
-        assert len(ev_data["tools_scanned"]) == 77
+        assert len(ev_data["tools_scanned"]) == 90
 
         single_finding = next(f for f in nikto_findings if f.scan_id != sj.id)
         r_single_ev = client.get(f"/api/v1/findings/{single_finding.id}/evidence")
@@ -591,3 +597,198 @@ def test_kali_output_file_security_and_endpoints(client):
         assert r_dl.status_code == 200
         assert "attachment; filename=\"poc.html\"" in r_dl.headers.get("content-disposition", "")
         assert b"PoC" in r_dl.content
+
+
+def test_expanded_arsenal_13_tools_applicability_argv_and_parsing(client):
+    """Verify input-aware applicability, shell=False argv builders, and conservative evidence parsing for Tools #78-#90."""
+    import json
+    from app.services.owasp_v2.applicability import enrich_target_from_output
+    from app.services.owasp_v2.dependency_manager import PipelinePhase
+
+    # 1. Plain HTTPS web target skips local/SAST/cloud/GraphQL/SSRFmap tools cleanly
+    web_info = parse_target("https://example.org/")
+    web_info.web_reachable = True
+    web_info.tls_reachable = True
+    web_info.port_scan_completed = True
+    web_info.open_ports = {80, 443}
+    completed = set(PipelinePhase)
+
+    for should_run in ("wapiti", "sslyze", "kiterunner"):
+        ok, _ = check_tool_applicability(TOOL_REGISTRY.get(should_run), web_info, completed, True)
+        assert ok, f"{should_run} should apply to HTTPS web target"
+
+    for should_skip in ("semgrep", "gitleaks", "grype", "osv-scanner", "cloudfox", "kubescape", "ssrfmap", "inql", "graphql-cop", "schemathesis"):
+        ok, reason = check_tool_applicability(TOOL_REGISTRY.get(should_skip), web_info, completed, True)
+        assert not ok and reason, f"{should_skip} should be skipped cleanly for plain HTTPS web target"
+
+    # 2. Enriching discovered GraphQL & OpenAPI routes enables API/GraphQL tools dynamically
+    enrich_target_from_output(web_info, "kiterunner", "200 GET https://example.org/graphql\n200 GET https://example.org/openapi.json")
+    assert web_info.is_graphql and web_info.graphql_urls and web_info.api_schema_urls
+    for api_tool in ("inql", "graphql-cop", "schemathesis"):
+        ok, _ = check_tool_applicability(TOOL_REGISTRY.get(api_tool), web_info, completed, True)
+        assert ok
+
+    # 3. Local source repository target enables SAST/secrets/OSV/grype/kubescape and uses safe argv arrays
+    src_info = parse_target("/workspace/demo-repo")
+    for src_tool in ("semgrep", "gitleaks", "osv-scanner", "grype", "kubescape"):
+        td = TOOL_REGISTRY.get(src_tool)
+        ok, _ = check_tool_applicability(td, src_info, completed, True)
+        assert ok, f"{src_tool} should apply to local directory path"
+        argv = TOOL_REGISTRY.build_command_argv(td, src_info)
+        assert any("/workspace/demo-repo" in tok for tok in argv)
+
+    # 4. SSRFmap rejects unauthorized arbitrary target on /kali/execute
+    r_ssrf = client.post(
+        "/api/v1/kali/execute",
+        json={"target": "https://unapproved-ssrf.example.com", "tool": "ssrfmap", "extra_args": ""},
+    )
+    assert r_ssrf.status_code == 403
+
+    # 5. Evidence parsers enforce CONFIRMED vs POTENTIAL vs INFORMATIONAL distinctions
+    kr_out = json.dumps({"url": "https://example.org/api/v1/users", "status": 200, "method": "GET"})
+    kr_parsed = parse_tool_output("kiterunner", kr_out, "https://example.org", "exec-kr")
+    assert len(kr_parsed) == 1 and kr_parsed[0].initial_confidence == "INFORMATIONAL"
+
+    grype_out = json.dumps({"matches": [{"vulnerability": {"id": "CVE-2025-1234", "severity": "High"}, "artifact": {"name": "openssl", "version": "1.1.1"}}]})
+    grype_parsed = parse_tool_output("grype", grype_out, "debian:12", "exec-grype")
+    assert len(grype_parsed) == 1 and grype_parsed[0].initial_confidence == "POTENTIAL"
+
+    sslyze_out = json.dumps({
+        "server_scan_results": [{
+            "server_location": {"hostname": "example.org"},
+            "scan_result": {"heartbleed": {"result": {"is_vulnerable_to_heartbleed": True}}},
+        }]
+    })
+    ssl_parsed = parse_tool_output("sslyze", sslyze_out, "example.org:443", "exec-ssl")
+    assert len(ssl_parsed) == 1 and ssl_parsed[0].initial_confidence == "CONFIRMED" and ssl_parsed[0].severity == "CRITICAL"
+
+    gl_out = json.dumps([{"RuleID": "aws-access-token", "File": "config.py", "StartLine": 12, "Match": "REDACTED"}])
+    gl_parsed = parse_tool_output("gitleaks", gl_out, ".", "exec-gl")
+    assert len(gl_parsed) == 1 and gl_parsed[0].initial_confidence == "CONFIRMED"
+
+    k8s_out = json.dumps({"summaryDetails": {"controls": {"C-0012": {"name": "Privileged container", "status": "failed", "scoreFactor": 8.0}}}})
+    k8s_parsed = parse_tool_output("kubescape", k8s_out, "./k8s.yaml", "exec-k8s")
+    assert len(k8s_parsed) == 1 and k8s_parsed[0].initial_confidence == "CONFIRMED" and k8s_parsed[0].severity == "HIGH"
+
+
+def test_advanced_command_profiles_safety_and_redaction(client):
+    """Verify shell-free Default/Deep/Custom argv profiles, unsupported flag fixes, secret redaction, and guardrails."""
+    from unittest.mock import MagicMock
+    from app.kali_bridge import build_kali_command_spec, redact_sensitive_output
+
+    # SSLyze 6.3.1: never uses unsupported --regular, supports custom ports & IPv6
+    s_def = build_kali_command_spec("sslyze", "example.org:8443", profile="default")
+    assert s_def["shell"] is False and isinstance(s_def["argv"], list)
+    assert "--regular" not in s_def["argv"]
+    assert "example.org:8443" in s_def["argv"]
+    s_v6 = build_kali_command_spec("sslyze", "2001:db8::1", profile="deep")
+    assert "[2001:db8::1]:443" in s_v6["argv"] and "--mozilla_config=intermediate" in s_v6["argv"]
+
+    # CloudFox 2.0.5: uses --outdir (not --out-dir), -o wide (not json), azure uses inventory (not all-checks)
+    cf_aws = build_kali_command_spec("cloudfox", "aws", profile="default", cloud_profile="ro")
+    assert "--outdir" in cf_aws["argv"] and "--out-dir" not in cf_aws["argv"] and "wide" in cf_aws["argv"] and "ro" in cf_aws["argv"]
+    cf_az = build_kali_command_spec("cloudfox", "azure", profile="default")
+    assert "azure" in cf_az["argv"] and "inventory" in cf_az["argv"] and "all-checks" not in cf_az["argv"]
+
+    # Schemathesis 4.34.4: Default uses safe positive non-stateful checks; Deep enables stateful + all checks
+    st_def = build_kali_command_spec("schemathesis", "https://api.example.org/openapi.json", profile="default")
+    assert "stateful" not in " ".join(st_def["argv"])
+    st_deep = build_kali_command_spec("schemathesis", "https://api.example.org/openapi.json", profile="deep")
+    assert "--phases" in st_deep["argv"] and "examples,coverage,fuzzing,stateful" in st_deep["argv"]
+
+    # Kiterunner 1.0.2: Default uses curated brute list, Deep uses cached apiroutes-260227
+    kr_def = build_kali_command_spec("kiterunner", "https://api.example.org", profile="default")
+    assert kr_def["argv"][:2] == ["kr", "brute"]
+    kr_deep = build_kali_command_spec("kiterunner", "https://api.example.org", profile="deep")
+    assert kr_deep["argv"][:2] == ["kr", "scan"] and "-A=apiroutes-260227:20000" in kr_deep["argv"]
+
+    # Custom profile passes tokenized flags without shell interpolation
+    cust = build_kali_command_spec("wapiti", "https://example.org", extra_args="-d 1 --scope url", profile="custom")
+    assert cust["shell"] is False and cust["argv"] == ["wapiti", "-u", "https://example.org", "-d", "1", "--scope", "url"]
+
+    # Secret redaction masks AWS keys, GitHub tokens, Bearer JWTs, PEM blocks
+    raw = "AKIAIOSFODNN7EXAMPLE ghp_1234567890abcdefghijKL Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abcdef.ghijkl"
+    red = redact_sensitive_output(raw)
+    assert "AKIAIOSFODNN7EXAMPLE" not in red and "ghp_1234567890abcdefghijKL" not in red and "eyJhbGciOiJIUzI1NiJ9" not in red
+
+    # CloudFox & Kubescape cluster reject missing credentials / cluster context cleanly (HTTP 400)
+    with patch("app.api.v1.endpoints.kali.inspect_kali_tool_environment", return_value={"aws": False, "azure": False, "gcp": False}):
+        r_cf = client.post("/api/v1/kali/execute", json={"target": "aws", "tool": "cloudfox"})
+        assert r_cf.status_code == 400
+    with patch("app.api.v1.endpoints.kali.inspect_kali_tool_environment", return_value={"kube_context": ""}):
+        r_ks = client.post("/api/v1/kali/execute", json={"target": "cluster", "tool": "kubescape"})
+        assert r_ks.status_code == 400
+
+    # SSRFmap rejects bare URL without request file & param even when authorized check passes
+    with patch("app.api.v1.endpoints.kali.check_target_authorization", return_value=MagicMock(is_authorized=True, asset_id="a1", status="APPROVED")), \
+         patch("app.api.v1.endpoints.kali.validate_target_ssrf_safety"):
+        r_ssrf_bad = client.post("/api/v1/kali/execute", json={"target": "/tmp/req.txt", "tool": "ssrfmap"})
+        assert r_ssrf_bad.status_code == 400
+
+    # Enriched /kali/tools exposes id, version, default_args, deep_args, input_type for Tools #78-#90
+    tools_cat = client.get("/api/v1/kali/tools").json()
+    flat = {t["name"]: t for items in tools_cat.values() for t in items}
+    assert flat["wapiti"]["id"] == 78 and flat["kubescape"]["id"] == 90
+    assert "default_args" in flat["sslyze"] and "deep_args" in flat["sslyze"] and "--regular" not in flat["sslyze"]["default_args"]
+
+
+def test_amass_active_wordlist_command_auth_and_parser(client):
+    """Verify Amass v5.1.1 active command uses Assetnote DNS wordlist, avoids unsupported -src/-ip on enum, enforces auth, and parses IPs conservatively."""
+    from app.kali_bridge import build_kali_command_spec
+
+    spec = build_kali_command_spec("amass", "https://example.org/", profile="default")
+    assert spec["shell"] is False
+    cmd_disp = str(spec["command_display"])
+    assert "amass enum" in cmd_disp
+    assert "-active" in cmd_disp and "-brute" in cmd_disp and "-passive" not in cmd_disp
+    assert "/usr/share/wordlists/dns/assetnote-dns.txt" in cmd_disp
+    assert "-min-for-recursive" in cmd_disp and "-max-depth" in cmd_disp
+    assert "amass subs" in cmd_disp and "-show -ip" in cmd_disp
+    assert "amass-post" in cmd_disp
+    assert "/tmp/amass_out.txt" in spec["report_paths"]
+    assert "/tmp/amass_enum.log" in spec["report_paths"]
+    # Unsupported v5.1.1 enum flags must not appear inside amass enum args
+    assert " -src " not in cmd_disp and " -o " not in cmd_disp.split("amass subs")[0]
+    # Pre-filled default flags submitted via UI must not duplicate flags
+    spec_prefilled = build_kali_command_spec(
+        "amass",
+        "https://example.org/",
+        extra_args="-active -brute -w /usr/share/wordlists/dns/assetnote-dns.txt -min-for-recursive 2 -max-depth 3 -nocolor -timeout 15 -log amass_enum.log",
+        profile="default",
+    )
+    assert str(spec_prefilled["command_display"]).count("-active") == 1
+
+    # Unauthorized target must be rejected cleanly with HTTP 403
+    r_unauth = client.post("/api/v1/kali/execute", json={"target": "unapproved-amass-target.example.com", "tool": "amass"})
+    assert r_unauth.status_code == 403
+
+    # Authorized apex domain without apex A/AAAA record (e.g. gov.pk) must proceed past DNS check for amass,
+    # whereas SecurityRestrictionError (e.g. localhost/cloud metadata) stays strictly blocked (HTTP 403).
+    from unittest.mock import MagicMock
+    from app.core.exceptions import SecurityRestrictionError, TargetValidationError
+    with patch("app.api.v1.endpoints.kali.check_target_authorization", return_value=MagicMock(is_authorized=True, asset_id="a-govpk", status="APPROVED")), \
+         patch("app.api.v1.endpoints.kali.validate_target_ssrf_safety", side_effect=TargetValidationError("DNS resolution failed for target host 'gov.pk': getaddrinfo failed.")), \
+         patch("app.api.v1.endpoints.kali.run_tool_on_kali", return_value={"output": "", "stderr": "", "returncode": 0, "elapsed_seconds": 0.1, "tool_available": True}) as mock_run:
+        r_apex = client.post("/api/v1/kali/execute", json={"target": "https://gov.pk/", "tool": "amass"})
+        assert r_apex.status_code == 200 and mock_run.called
+    with patch("app.api.v1.endpoints.kali.check_target_authorization", return_value=MagicMock(is_authorized=True, asset_id="a-local", status="APPROVED")), \
+         patch("app.api.v1.endpoints.kali.validate_target_ssrf_safety", side_effect=SecurityRestrictionError("Target hostname 'localhost' is a prohibited loopback reference.")):
+        r_ssrf = client.post("/api/v1/kali/execute", json={"target": "http://localhost/", "tool": "amass"})
+        assert r_ssrf.status_code == 403
+
+    # Parser captures deduplicated hostnames + IPs + ASNs and marks HTTP reachability unverified (INFORMATIONAL)
+    sample_out = (
+        "example.org 93.184.216.34\n"
+        "[Brute] api.example.org 93.184.216.35\n"
+        "[Brute] api.example.org 93.184.216.35\n"
+        "ASN: 15133 - EDGECAST\n"
+    )
+    parsed = parse_tool_output("amass", sample_out, "example.org", "exec-amass-1")
+    assert len(parsed) == 1
+    assert parsed[0].initial_confidence == "INFORMATIONAL"
+    assert parsed[0].severity == "INFO"
+    assert parsed[0].evidence["http_live_verified"] is False
+    assert parsed[0].evidence["discovered_hostnames"] == ["api.example.org", "example.org"]
+    recs = {r["hostname"]: r for r in parsed[0].evidence["records"]}
+    assert recs["api.example.org"]["ips"] == ["93.184.216.35"]
+    assert recs["api.example.org"]["sources"] == ["Brute"]

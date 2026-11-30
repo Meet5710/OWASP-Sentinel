@@ -188,89 +188,84 @@ def _argv_testssl(target_info: Any) -> list[str]:
     ]
 
 
+def _spec_argv(tool_name: str, target_val: str, **kwargs: Any) -> list[str]:
+    from app.kali_bridge import build_kali_command_spec
+
+    spec = build_kali_command_spec(tool_name, target_val, profile="default", **kwargs)
+    argv = spec["argv"]
+    return list(argv) if isinstance(argv, list) else [str(argv)]
+
+
 def _argv_wapiti(target_info: Any) -> list[str]:
-    url = target_info.base_url
-    return [
-        "sh", "-c",
-        'OUT=$(mktemp -d); wapiti -u "$1" --flush-session --no-bugreport -d 2 -f json -o "$OUT/report.json"; '
-        'rc=$?; [ -f "$OUT/report.json" ] && cat "$OUT/report.json"; rm -rf "$OUT"; exit $rc',
-        "_", url,
-    ]
+    return _spec_argv("wapiti", target_info.base_url)
 
 
 def _argv_sslyze(target_info: Any) -> list[str]:
     port = target_info.port or 443
-    return ["sslyze", "--json_out=-", "--quiet", f"{target_info.hostname}:{port}"]
+    return _spec_argv("sslyze", f"{target_info.hostname}:{port}")
 
 
 def _argv_ssrfmap(target_info: Any) -> list[str]:
     req_file = getattr(target_info, "request_file", "") or "/tmp/request.txt"
     param = getattr(target_info, "ssrf_param", "") or "url"
-    return ["ssrfmap", "-r", req_file, "-p", param]
+    return _spec_argv("ssrfmap", req_file, ssrf_param=param)
 
 
 def _argv_kiterunner(target_info: Any) -> list[str]:
-    return [
-        "kr", "brute", target_info.base_url,
-        "-w", "/usr/share/seclists/Discovery/Web-Content/api/api-endpoints.txt",
-        "-d", "0", "-x", "10", "-o", "json", "-q",
-    ]
+    return _spec_argv("kiterunner", target_info.base_url)
 
 
 def _argv_inql(target_info: Any) -> list[str]:
     gurls = getattr(target_info, "graphql_urls", []) or []
     target_gql = gurls[0] if gurls else target_info.base_url
-    return [
-        "sh", "-c",
-        'OUT=$(mktemp -d); inql -t "$1" -o "$OUT" --no-generate-html --no-generate-queries; '
-        'rc=$?; find "$OUT" -maxdepth 2 -type f; [ -f "$OUT/schema.json" ] && head -c 60000 "$OUT/schema.json"; rm -rf "$OUT"; exit $rc',
-        "_", target_gql,
-    ]
+    return _spec_argv("inql", target_gql)
 
 
 def _argv_graphql_cop(target_info: Any) -> list[str]:
     gurls = getattr(target_info, "graphql_urls", []) or []
     target_gql = gurls[0] if gurls else target_info.base_url
-    return ["graphql-cop", "-t", target_gql, "-o", "json"]
+    return _spec_argv("graphql-cop", target_gql)
 
 
 def _argv_schemathesis(target_info: Any) -> list[str]:
     surls = getattr(target_info, "api_schema_urls", []) or []
     gurls = getattr(target_info, "graphql_urls", []) or []
     loc = surls[0] if surls else (gurls[0] if gurls else (getattr(target_info, "source_path", "") or target_info.base_url))
-    return ["schemathesis", "run", loc, "--checks", "all", "--rate-limit", "60/m"]
+    return _spec_argv("schemathesis", loc)
 
 
 def _argv_semgrep(target_info: Any) -> list[str]:
     src = getattr(target_info, "source_path", "") or "."
-    return ["semgrep", "scan", "--config", "auto", "--json", "--quiet", src]
+    return _spec_argv("semgrep", src)
 
 
 def _argv_gitleaks(target_info: Any) -> list[str]:
     src = getattr(target_info, "source_path", "") or "."
-    return ["gitleaks", "detect", "-s", src, "--no-git", "--redact=100", "-f", "json", "-r", "-"]
+    return _spec_argv("gitleaks", src, gitleaks_is_git=bool(getattr(target_info, "is_git_repo", False)))
 
 
 def _argv_grype(target_info: Any) -> list[str]:
     tgt = getattr(target_info, "image_ref", "") or getattr(target_info, "source_path", "") or "."
-    return ["grype", tgt, "-o", "json", "-q"]
+    return _spec_argv("grype", tgt)
 
 
 def _argv_osv_scanner(target_info: Any) -> list[str]:
     src = getattr(target_info, "source_path", "") or "."
-    return ["osv-scanner", "scan", "source", "-r", src, "-f", "json"]
+    return _spec_argv("osv-scanner", src)
 
 
 def _argv_cloudfox(target_info: Any) -> list[str]:
     prov = getattr(target_info, "cloud_provider", "") or "aws"
-    if prov not in ("aws", "azure", "gcp"):
-        prov = "aws"
-    return ["cloudfox", prov, "all-checks"]
+    return _spec_argv("cloudfox", prov)
+
+
+def _argv_amass(target_info: Any) -> list[str]:
+    return _spec_argv("amass", target_info.hostname)
 
 
 def _argv_kubescape(target_info: Any) -> list[str]:
     ktgt = getattr(target_info, "k8s_target", "") or getattr(target_info, "source_path", "") or getattr(target_info, "image_ref", "") or "."
-    return ["kubescape", "scan", ktgt, "-f", "json"]
+    return _spec_argv("kubescape", ktgt)
 
 
 _TOOL_DEFINITIONS: list[ToolDefinition] = [
@@ -324,14 +319,21 @@ _TOOL_DEFINITIONS: list[ToolDefinition] = [
     ),
     ToolDefinition(
         name="amass", display_name="Amass", category="Network Reconnaissance & Scanning",
-        description="Subdomain enumeration & OSINT",
+        description="Active & brute-force subdomain enumeration with Assetnote DNS wordlist",
         phase=PipelinePhase.SUBDOMAIN_DISCOVERY, target_type=TargetType.DOMAIN,
-        risk_level=RiskLevel.PASSIVE, binary_name="amass",
-        command_args=["amass", "enum", "-passive", "-nocolor", "-d", "{host}"],
+        risk_level=RiskLevel.LOW, binary_name="amass",
+        command_args=[
+            "amass", "enum", "-active", "-brute",
+            "-w", "/usr/share/wordlists/dns/assetnote-dns.txt",
+            "-min-for-recursive", "2", "-max-depth", "3",
+            "-nocolor", "-timeout", "15", "-log", "amass_enum.log", "-d", "{host}",
+        ],
         version_args=["-version"],
         input_requirements=["public_domain"], dependencies=["TARGET_VALIDATION"],
         applicability_conditions={"target_type": "domain", "requires_public_target": True},
         output_format="text",
+        installed_version="5.1.1",
+        argv_builder=_argv_amass,
     ),
     ToolDefinition(
         name="fierce", display_name="Fierce", category="Network Reconnaissance & Scanning",

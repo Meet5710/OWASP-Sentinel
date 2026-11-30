@@ -22,7 +22,11 @@ import requests
 from sqlalchemy import func, select
 
 from app.db.session import SessionLocal
-from app.kali_bridge import run_tool_on_kali
+from app.kali_bridge import (
+    collect_report_payload_on_kali,
+    extract_output_roots_from_execution,
+    run_tool_on_kali,
+)
 from app.models.db.asset import AuthorizedAsset
 from app.models.db.finding import Finding, FindingCategoryMapping, TechnicalObservation
 from app.models.db.owasp_v2 import OWASPv2Scan
@@ -236,13 +240,27 @@ class OWASPv2Orchestrator:
 
                         # Parse structured findings and persist incrementally so OWASP Findings updates live
                         parsed_from_tool: list[ParsedFinding] = []
-                        if exec_rec.stdout and exec_rec.status in ("COMPLETED", "TIMEOUT", "SKIPPED"):
-                            parsed_from_tool = parse_tool_output(
-                                tool_name=tool.name,
-                                stdout=exec_rec.stdout,
-                                target=target_info.raw_input,
-                                tool_execution_id=db_exec.id,
+                        should_parse = exec_rec.status in ("COMPLETED", "TIMEOUT", "SKIPPED") or (
+                            exec_rec.status == "FAILED" and exec_rec.exit_code in (1, 2)
+                        )
+                        if should_parse:
+                            roots = extract_output_roots_from_execution(
+                                exec_rec.command_display,
+                                exec_rec.stdout or "",
+                                exec_rec.stderr or "",
                             )
+                            parse_payload = (
+                                collect_report_payload_on_kali(roots, exec_rec.stdout or "")
+                                if roots
+                                else (exec_rec.stdout or "")
+                            )
+                            if parse_payload:
+                                parsed_from_tool = parse_tool_output(
+                                    tool_name=tool.name,
+                                    stdout=parse_payload,
+                                    target=target_info.raw_input,
+                                    tool_execution_id=db_exec.id,
+                                )
                             all_candidates.extend(parsed_from_tool)
                             if parsed_from_tool:
                                 db_exec.findings_extracted = len(parsed_from_tool)

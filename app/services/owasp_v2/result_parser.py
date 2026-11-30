@@ -836,6 +836,20 @@ def parse_xsrfprobe(output: str, target: str, exec_id: str) -> list[ParsedFindin
     return findings
 
 
+def _norm_sev(val: str) -> str:
+    """Normalize arbitrary scanner severity strings into Sentinel severity levels."""
+    s = (val or "").strip().upper()
+    if s in ("CRITICAL", "CRIT"):
+        return "CRITICAL"
+    if s in ("HIGH", "ERROR"):
+        return "HIGH"
+    if s in ("MEDIUM", "MED", "WARNING", "WARN", "MODERATE"):
+        return "MEDIUM"
+    if s in ("LOW", "MINOR"):
+        return "LOW"
+    return "INFO"
+
+
 def _extract_json_payload(output: str) -> Any:
     """Parse JSON even if preceded/followed by CLI progress lines."""
     text = (output or "").strip()
@@ -922,6 +936,20 @@ def parse_sslyze(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
         sr = srv.get("scan_result") or {}
         loc = srv.get("server_location") or {}
         host = loc.get("hostname") or target
+        scan_status = str(srv.get("scan_status") or "")
+        if "ERROR" in scan_status.upper() or srv.get("connectivity_error_trace"):
+            findings.append(ParsedFinding(
+                tool_name="sslyze",
+                tool_execution_id=exec_id,
+                technical_issue_type="SSLYZE_CONNECTION_FAILURE",
+                issue_category="recon",
+                title=f"SSLyze Connection / TLS Handshake Failed on {host}",
+                description=f"SSLyze could not establish a TLS connection ({scan_status or 'connectivity error'}). This is a network connectivity state, not a cryptographic flaw.",
+                severity="INFO",
+                initial_confidence="INFORMATIONAL",
+                evidence={"host": host, "scan_status": scan_status},
+            ))
+            continue
 
         checks: list[tuple[str, str, str, bool]] = []
         hb = ((sr.get("heartbleed") or {}).get("result") or {})
@@ -934,6 +962,24 @@ def parse_sslyze(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
         robot_res = str(robot.get("robot_result") or "")
         if "VULNERABLE" in robot_res and "NOT_VULNERABLE" not in robot_res:
             checks.append(("SSLYZE_ROBOT", "HIGH", f"ROBOT Bleichenbacher Oracle ({robot_res})", True))
+
+        comp = ((sr.get("tls_compression") or {}).get("result") or {})
+        if comp.get("supports_compression"):
+            checks.append(("SSLYZE_CRIME_COMPRESSION", "MEDIUM", "TLS Compression Supported (CRIME Risk)", True))
+
+        reneg = ((sr.get("session_renegotiation") or {}).get("result") or {})
+        if reneg.get("is_vulnerable_to_client_renegotiation_dos") or (reneg and reneg.get("supports_secure_renegotiation") is False):
+            checks.append(("SSLYZE_INSECURE_RENEGOTIATION", "MEDIUM", "Insecure TLS Session Renegotiation Configuration", True))
+
+        cert_deps = (((sr.get("certificate_info") or {}).get("result") or {}).get("certificate_deployments") or [])
+        for dep in cert_deps:
+            for pval in (dep.get("path_validation_results") or []):
+                if pval.get("was_validation_successful") is False:
+                    err_msg = str(pval.get("openssl_error_string") or "Certificate trust chain validation failed")
+                    checks.append(("SSLYZE_CERT_VALIDATION_FAILED", "MEDIUM", f"TLS Certificate Validation Failed: {err_msg}", True))
+                    break
+            if dep.get("leaf_certificate_subject_matches_hostname") is False:
+                checks.append(("SSLYZE_CERT_HOSTNAME_MISMATCH", "MEDIUM", "TLS Certificate Subject Does Not Match Hostname", True))
 
         legacy_protos = []
         for pkey, pname in (
@@ -1083,6 +1129,42 @@ def parse_graphql_cop(output: str, target: str, exec_id: str) -> list[ParsedFind
 
 def parse_schemathesis(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
     findings: list[ParsedFinding] = []
+    data = _extract_json_payload(output)
+    if isinstance(data, dict) and ("failures" in data or "errors" in data or "results" in data or "total" in data):
+        failures = data.get("failures") or []
+        errors = data.get("errors") or []
+        if not failures and isinstance(data.get("results"), list):
+            for res in data["results"]:
+                if isinstance(res, dict) and str(res.get("status") or "").lower() in ("failure", "error"):
+                    failures.append(res)
+        if failures:
+            has_5xx = any("500" in json.dumps(f) or "server_error" in json.dumps(f).lower() for f in failures)
+            findings.append(ParsedFinding(
+                tool_name="schemathesis",
+                tool_execution_id=exec_id,
+                technical_issue_type="SCHEMATHESIS_API_SERVER_ERROR_5XX" if has_5xx else "SCHEMATHESIS_SCHEMA_CONFORMANCE_FAILURE",
+                issue_category="misconfiguration",
+                title=f"Schemathesis Detected {len(failures)} API Check Failure(s)",
+                description="Property-based OpenAPI/GraphQL testing recorded failing endpoint responses against schema contracts.",
+                severity="HIGH" if has_5xx else "MEDIUM",
+                initial_confidence="CONFIRMED" if has_5xx else "POTENTIAL",
+                evidence={"vulnerable_url": target, "affected_urls": [target], "failures": failures[:15]},
+                cwe_ids=["CWE-20", "CWE-209"] if has_5xx else ["CWE-20"],
+            ))
+        elif errors:
+            findings.append(ParsedFinding(
+                tool_name="schemathesis",
+                tool_execution_id=exec_id,
+                technical_issue_type="SCHEMATHESIS_RUNTIME_ERROR",
+                issue_category="recon",
+                title=f"Schemathesis Execution Reported {len(errors)} Schema/Request Error(s)",
+                description="Schemathesis encountered errors fetching or executing API schema checks.",
+                severity="INFO",
+                initial_confidence="INFORMATIONAL",
+                evidence={"vulnerable_url": target, "errors": errors[:10]},
+            ))
+        return findings
+
     has_5xx = bool(re.search(r"500 Internal Server Error|Received a response with 5\d\d|Server error", output, re.IGNORECASE))
     has_fail = "FAIL" in output or "FAILURE" in output or "FAILED" in output
     if has_5xx:
@@ -1212,12 +1294,14 @@ def parse_grype(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
     for m in (data.get("matches") or []):
         v = m.get("vulnerability") or {}
         art = m.get("artifact") or {}
+        fix = (v.get("fix") or {}).get("versions") or []
         vid = str(v.get("id") or "")
         if vid:
             recs.append({
                 "id": vid,
                 "severity": _norm_sev(str(v.get("severity") or "MEDIUM")),
                 "package": f"{art.get('name', '?')}@{art.get('version', '?')}",
+                "fixed_in": ", ".join(str(x) for x in fix[:3]) if fix else "none",
             })
     return _parse_sca_cves("grype", exec_id, target, recs)
 
@@ -1230,13 +1314,22 @@ def parse_osv_scanner(output: str, target: str, exec_id: str) -> list[ParsedFind
     for res in (data.get("results") or []):
         for pkg in (res.get("packages") or []):
             pinfo = pkg.get("package") or {}
+            eco = str(pinfo.get("ecosystem") or "")
             for v in (pkg.get("vulnerabilities") or []):
                 vid = str(v.get("id") or "")
+                fixed_vers: list[str] = []
+                for aff in (v.get("affected") or []):
+                    for rng in (aff.get("ranges") or []):
+                        for ev in (rng.get("events") or []):
+                            if ev.get("fixed"):
+                                fixed_vers.append(str(ev["fixed"]))
                 if vid:
                     recs.append({
                         "id": vid,
+                        "ecosystem": eco,
                         "severity": "HIGH" if vid.startswith("CVE-") else "MEDIUM",
                         "package": f"{pinfo.get('name', '?')}@{pinfo.get('version', '?')}",
+                        "fixed_in": ", ".join(fixed_vers[:3]) if fixed_vers else "check advisory",
                     })
     return _parse_sca_cves("osv-scanner", exec_id, target, recs)
 
@@ -1289,7 +1382,77 @@ def parse_kubescape(output: str, target: str, exec_id: str) -> list[ParsedFindin
     return findings
 
 
+def parse_amass(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
+    """Parse Amass v5.1.1 active enumeration + `amass subs -show -ip` output without assuming HTTP-live."""
+    from urllib.parse import urlparse
+
+    domain = urlparse(target).hostname or target.strip().lower()
+    domain = domain.split("/")[0].split(":")[0].lower()
+    if not domain:
+        return []
+
+    subdomains: dict[str, dict[str, Any]] = {}
+    asn_lines: list[str] = []
+
+    for raw in (output or "").splitlines():
+        ln = raw.strip()
+        if not ln:
+            continue
+        if ln.startswith("ASN:"):
+            asn_lines.append(ln)
+            continue
+        # Match optional [Source] prefix and host + optional IP tokens from `amass subs -show -ip`
+        src = ""
+        m_src = re.match(r"^\[([^\]]+)\]\s+(.+)$", ln)
+        body = ln
+        if m_src:
+            src = m_src.group(1).strip()
+            body = m_src.group(2).strip()
+        parts = body.split()
+        if not parts:
+            continue
+        cand_host = parts[0].strip(".,;()").lower()
+        if cand_host == domain or cand_host.endswith(f".{domain}"):
+            if not re.match(r"^[a-z0-9](?:[a-z0-9\-_]{0,61}[a-z0-9])?(?:\.[a-z0-9\-_]+)+$", cand_host):
+                continue
+            entry = subdomains.setdefault(cand_host, {"hostname": cand_host, "ips": [], "sources": []})
+            if src and src not in entry["sources"]:
+                entry["sources"].append(src)
+            for tok in parts[1:]:
+                clean_tok = tok.strip(".,;()[]")
+                if re.match(r"^(?:\d{1,3}\.){3}\d{1,3}$|^[0-9a-fA-F:]+:[0-9a-fA-F:]*$", clean_tok):
+                    if clean_tok not in entry["ips"]:
+                        entry["ips"].append(clean_tok)
+
+    if not subdomains:
+        return []
+
+    records = sorted(subdomains.values(), key=lambda x: x["hostname"])
+    return [ParsedFinding(
+        tool_name="amass",
+        tool_execution_id=exec_id,
+        technical_issue_type="AMASS_ACTIVE_SUBDOMAIN_ENUMERATION",
+        issue_category="recon",
+        title=f"Amass Active Enumeration Discovered {len(records)} Hostname(s)",
+        description=(
+            f"Amass active/brute DNS enumeration identified {len(records)} deduplicated DNS name(s) under '{domain}'. "
+            "HTTP reachability is not assumed until probed separately."
+        ),
+        severity="INFO",
+        initial_confidence="INFORMATIONAL",
+        evidence={
+            "root_domain": domain,
+            "discovered_hostnames": [r["hostname"] for r in records[:100]],
+            "records": records[:100],
+            "asn_summary": asn_lines[:10],
+            "http_live_verified": False,
+        },
+        cwe_ids=[],
+    )]
+
+
 _EXTRA_PARSERS = {
+    "amass": parse_amass,
     "wapiti": parse_wapiti,
     "sslyze": parse_sslyze,
     "ssrfmap": parse_ssrfmap,

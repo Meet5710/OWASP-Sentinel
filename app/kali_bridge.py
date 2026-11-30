@@ -165,11 +165,501 @@ def normalize_target_for_tool(tool: str, target: str) -> str:
         # Preserve raw JWT tokens when passed directly to jwt-tool
         if tool_key == "jwt-tool" and cleaned.startswith("eyJ") and cleaned.count(".") >= 2:
             return cleaned
+        if cleaned.startswith(("/", "./", "../")):
+            return cleaned
         if "://" not in cleaned:
             return f"https://{cleaned}"
         return cleaned
 
     return cleaned
+
+
+_SECRET_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AKIA****************"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b"), "ghp_****************"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "github_pat_****************"),
+    (re.compile(r"(Authorization\s*:\s*Bearer\s+)[A-Za-z0-9._\-]{16,}", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED PRIVATE KEY]"),
+)
+
+
+def redact_sensitive_output(text: str) -> str:
+    """Redact accidental secret values, API tokens, or private keys in logs/UI output."""
+    out = text or ""
+    for pat, repl in _SECRET_REDACTION_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
+
+# Verified Default & Deep command profiles (plus Amass active enumeration profile).
+ADVANCED_TOOL_PROFILES: dict[str, dict[str, object]] = {
+    "amass": {
+        "id": 5,
+        "version": "5.1.1",
+        "input_type": "Target Root Domain (e.g. example.com)",
+        "default_args": "-active -brute -w /usr/share/wordlists/dns/assetnote-dns.txt -min-for-recursive 2 -max-depth 3 -nocolor -timeout 15 -log amass_enum.log",
+        "deep_args": "-active -brute -alts -w /usr/share/wordlists/dns/assetnote-dns.txt -min-for-recursive 2 -max-depth 3 -nocolor -timeout 30 -log amass_enum.log",
+        "report_paths": ["/tmp/amass_out.txt", "/tmp/amass_enum.log"],
+        "requires_credentials": False,
+        "requires_special_input": "",
+    },
+    "wapiti": {
+        "id": 78,
+        "version": "3.2.10",
+        "input_type": "Website URL (http/https)",
+        "default_args": "--scope folder -m all -l 2 -d 2 --max-scan-time 300 --flush-session --no-bugreport -f json -o /tmp/wapiti_report.json",
+        "deep_args": "--scope folder -m all -l 2 -d 5 --max-scan-time 900 --flush-session --no-bugreport -f json -o /tmp/wapiti_report.json",
+        "report_paths": ["/tmp/wapiti_report.json"],
+        "requires_credentials": False,
+        "requires_special_input": "",
+    },
+    "sslyze": {
+        "id": 79,
+        "version": "6.3.1",
+        "input_type": "Hostname or Host:Port",
+        "default_args": "--certinfo --tlsv1_2 --tlsv1_3 --tlsv1_1 --tlsv1 --sslv3 --sslv2 --heartbleed --openssl_ccs --robot --compression --reneg --http_headers --json_out=/tmp/sslyze_report.json --quiet",
+        "deep_args": "--mozilla_config=intermediate --certinfo --tlsv1_3 --tlsv1_2 --tlsv1_1 --tlsv1 --sslv3 --sslv2 --heartbleed --openssl_ccs --robot --compression --reneg --http_headers --elliptic_curves --resum --early_data --fallback --ems --json_out=/tmp/sslyze_report.json --quiet",
+        "report_paths": ["/tmp/sslyze_report.json"],
+        "requires_credentials": False,
+        "requires_special_input": "",
+    },
+    "ssrfmap": {
+        "id": 80,
+        "version": "git-main",
+        "input_type": "Authorized HTTP Request File (-r /path/req.txt) + SSRF Param",
+        "default_args": "-p url -m portscan --level 1 --logfile /tmp/ssrfmap_report.log",
+        "deep_args": "-p url -m portscan,network --level 3 -v --logfile /tmp/ssrfmap_report.log",
+        "report_paths": ["/tmp/ssrfmap_report.log"],
+        "requires_credentials": False,
+        "requires_special_input": "Requires raw HTTP request file (-r) and candidate parameter (-p)",
+    },
+    "kiterunner": {
+        "id": 81,
+        "version": "1.0.2",
+        "input_type": "API Base URL",
+        "default_args": "brute -w /usr/share/seclists/Discovery/Web-Content/api/api-endpoints.txt -d 0 -x 10 -j 1 -o json -q",
+        "deep_args": "scan -A=apiroutes-260227:20000 -x 20 -j 1 -o json",
+        "report_paths": [],
+        "requires_credentials": False,
+        "requires_special_input": "",
+    },
+    "inql": {
+        "id": 82,
+        "version": "4.0.5",
+        "input_type": "GraphQL Endpoint URL or Schema JSON File",
+        "default_args": "--no-generate-html --no-generate-queries -o /tmp/inql_out",
+        "deep_args": "--generate-cycles --cycles-timeout 30 --generate-tsv -o /tmp/inql_out",
+        "report_paths": ["/tmp/inql_out"],
+        "requires_credentials": False,
+        "requires_special_input": "",
+    },
+    "graphql-cop": {
+        "id": 83,
+        "version": "git-main",
+        "input_type": "GraphQL Endpoint URL",
+        "default_args": "-o json",
+        "deep_args": "-o json -f -d",
+        "report_paths": [],
+        "requires_credentials": False,
+        "requires_special_input": "",
+    },
+    "schemathesis": {
+        "id": 84,
+        "version": "4.34.4",
+        "input_type": "OpenAPI/Swagger or GraphQL Schema URL/File",
+        "default_args": "--checks not_a_server_error,status_code_conformance,content_type_conformance,response_headers_conformance,response_schema_conformance --mode positive --phases examples,coverage --max-examples 30 --workers 2 --continue-on-failure --request-timeout 15 --request-retries 1 --rate-limit 5/s --report json --report-json-path /tmp/schemathesis_report.json",
+        "deep_args": "--checks all --mode all --phases examples,coverage,fuzzing,stateful --max-examples 100 --workers 2 --continue-on-failure --request-timeout 15 --request-retries 1 --rate-limit 5/s --report json --report-json-path /tmp/schemathesis_report.json",
+        "report_paths": ["/tmp/schemathesis_report.json"],
+        "requires_credentials": False,
+        "requires_special_input": "Deep stateful testing modifies state; use disposable test accounts",
+    },
+    "semgrep": {
+        "id": 85,
+        "version": "1.187.0",
+        "input_type": "Local Source Code Directory or Git Repository Path",
+        "default_args": "--config p/default --json --output /tmp/semgrep_report.json --metrics=off",
+        "deep_args": "--config p/default --config p/owasp-top-ten --config p/security-audit --json --output /tmp/semgrep_report.json --sarif --sarif-output /tmp/semgrep_report.sarif --dataflow-traces --metrics=off",
+        "report_paths": ["/tmp/semgrep_report.json", "/tmp/semgrep_report.sarif"],
+        "requires_credentials": False,
+        "requires_special_input": "Requires local source code or repository path",
+    },
+    "gitleaks": {
+        "id": 86,
+        "version": "8.26.0",
+        "input_type": "Local Git Repository or Source Directory Path",
+        "default_args": "--report-format json --report-path /tmp/gitleaks_report.json --redact --no-banner",
+        "deep_args": "--report-format json --report-path /tmp/gitleaks_report.json --redact --max-decode-depth 3 -v --no-banner",
+        "report_paths": ["/tmp/gitleaks_report.json"],
+        "requires_credentials": False,
+        "requires_special_input": "Requires local repository or directory path",
+    },
+    "grype": {
+        "id": 87,
+        "version": "0.122.1",
+        "input_type": "Source Directory (dir:<path>) or Container Image (<image>:<tag>)",
+        "default_args": "-o json --file /tmp/grype_report.json -q",
+        "deep_args": "--add-cpes-if-none -o json --file /tmp/grype_report.json",
+        "report_paths": ["/tmp/grype_report.json"],
+        "requires_credentials": False,
+        "requires_special_input": "Requires container image ref, SBOM, or local directory",
+    },
+    "osv-scanner": {
+        "id": 88,
+        "version": "2.7.1",
+        "input_type": "Local Source Directory or Repository Lockfiles",
+        "default_args": "-r --format json --output-file /tmp/osv_report.json",
+        "deep_args": "-r --no-ignore --include-git-root --format json --output-file /tmp/osv_report.json",
+        "report_paths": ["/tmp/osv_report.json"],
+        "requires_credentials": False,
+        "requires_special_input": "Requires local source directory or lockfile path",
+    },
+    "cloudfox": {
+        "id": 89,
+        "version": "2.0.5",
+        "input_type": "Cloud Provider (aws/azure/gcp) + Configured Credentials",
+        "default_args": "aws all-checks -o wide --outdir /tmp/cloudfox_report -y",
+        "deep_args": "aws all-checks -o wide -v 3 --outdir /tmp/cloudfox_report -y",
+        "report_paths": ["/tmp/cloudfox_report"],
+        "requires_credentials": True,
+        "requires_special_input": "Requires AWS/Azure/GCP CLI credentials configured in container",
+    },
+    "kubescape": {
+        "id": 90,
+        "version": "4.0.21",
+        "input_type": "Kubernetes Manifest Directory or Cluster Context",
+        "default_args": "--format json --output /tmp/kubescape_report.json",
+        "deep_args": "--format json,sarif --output /tmp/kubescape_report --verbose",
+        "report_paths": ["/tmp/kubescape_report.json", "/tmp/kubescape_report.sarif"],
+        "requires_credentials": True,
+        "requires_special_input": "Requires K8s manifests path or explicit kube-context",
+    },
+}
+
+
+def _normalize_host_port(target: str) -> str:
+    """Extract clean host:port (preserving IPv6 brackets and custom ports) for SSLyze."""
+    cleaned = (target or "").strip()
+    if "://" in cleaned:
+        parsed = urlparse(cleaned)
+        host = parsed.hostname or cleaned
+        port = parsed.port or (80 if parsed.scheme.lower() == "http" else 443)
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        return f"{host}:{port}"
+    if cleaned.startswith("["):
+        return cleaned if "]:" in cleaned else f"{cleaned}:443"
+    if cleaned.count(":") == 1:
+        return cleaned
+    if cleaned.count(":") > 1:
+        return f"[{cleaned}]:443"
+    return f"{cleaned}:443"
+
+
+def _safe_split_flags(extra: str) -> list[str]:
+    """Tokenize CLI flags safely using shlex without shell interpolation."""
+    if not extra or not extra.strip():
+        return []
+    try:
+        return shlex.split(extra.strip())
+    except ValueError as exc:
+        raise ValueError(f"Malformed CLI flag syntax: {exc}") from exc
+
+
+def build_kali_command_spec(
+    tool: str,
+    target: str,
+    extra_args: str = "",
+    profile: str = "default",
+    auth_header: str = "",
+    cookie: str = "",
+    ssrf_param: str = "",
+    kube_context: str = "",
+    cloud_profile: str = "",
+    gitleaks_is_git: bool = False,
+) -> dict[str, object]:
+    """Build a shell-free argument array and report metadata for Kali tools.
+
+    Always passes arguments as an argv array (`shell=False`) for Tools #78-#90
+    and merges validated profile flags safely.
+    """
+    tool_key = tool.strip().lower()
+    prof = (profile or "default").strip().lower()
+    if prof not in ("default", "deep", "custom"):
+        prof = "default"
+
+    norm_target = normalize_target_for_tool(tool, target)
+    user_tokens = _safe_split_flags(extra_args)
+
+    # Allow CLI help/version probes directly with zero side effects
+    info_flags = {"-h", "--help", "--version", "-v", "version", "help", "--list-modules", "-l", "--list-tests"}
+    if user_tokens and any(tok in info_flags for tok in user_tokens):
+        bin_name = "kr" if tool_key == "kiterunner" else tool.strip()
+        argv = [bin_name, *user_tokens]
+        return {
+            "argv": argv,
+            "shell": False,
+            "command_display": shlex.join(argv),
+            "report_paths": [],
+            "is_info_only": True,
+        }
+
+    meta = ADVANCED_TOOL_PROFILES.get(tool_key)
+    if meta is None:
+        cmd_str = build_kali_command(tool, target, extra_args)
+        return {
+            "argv": cmd_str,
+            "shell": True,
+            "command_display": cmd_str,
+            "report_paths": extract_output_roots_from_execution(cmd_str, ""),
+            "is_info_only": False,
+        }
+
+    # Resolve profile base tokens + extra user tokens without duplicating pre-filled defaults
+    profile_tokens: list[str] = []
+    if prof in ("default", "deep"):
+        key = "deep_args" if prof == "deep" else "default_args"
+        profile_tokens = _safe_split_flags(str(meta[key]))
+    if prof == "custom" or user_tokens == profile_tokens or (
+        tool_key == "amass" and any(tok in user_tokens for tok in ("-active", "-w", "-brute"))
+    ):
+        base_tokens = user_tokens
+    else:
+        base_tokens = profile_tokens + user_tokens
+    report_paths: list[str] = list(meta.get("report_paths") or [])  # type: ignore[arg-type]
+
+    # Auth header & cookie helpers
+    clean_header = (auth_header or "").strip()
+    clean_cookie = (cookie or "").strip()
+
+    if tool_key == "wapiti":
+        argv = ["wapiti", "-u", norm_target, *base_tokens]
+        if clean_header and "-H" not in base_tokens:
+            argv.extend(["-H", clean_header])
+        if clean_cookie and "-C" not in base_tokens:
+            argv.extend(["-C", clean_cookie])
+
+    elif tool_key == "sslyze":
+        host_port = _normalize_host_port(target)
+        argv = ["sslyze", *base_tokens, host_port]
+
+    elif tool_key == "ssrfmap":
+        tokens = list(base_tokens)
+        if "-r" not in tokens:
+            tokens = ["-r", norm_target, *tokens]
+        eff_param = (ssrf_param or "").strip()
+        if eff_param:
+            if "-p" in tokens:
+                idx = tokens.index("-p")
+                if idx + 1 < len(tokens):
+                    tokens[idx + 1] = eff_param
+            else:
+                tokens.extend(["-p", eff_param])
+        argv = ["ssrfmap", *tokens]
+
+    elif tool_key == "kiterunner":
+        tokens = list(base_tokens)
+        if tokens and tokens[0] in ("scan", "brute"):
+            sub, rest = tokens[0], tokens[1:]
+        else:
+            sub, rest = "brute", tokens
+        argv = ["kr", sub, norm_target, *rest]
+        if clean_header and "-H" not in rest:
+            argv.extend(["-H", clean_header])
+
+    elif tool_key == "inql":
+        in_flag = "-f" if (norm_target.endswith(".json") or norm_target.startswith(("/", "./"))) else "-t"
+        argv = ["inql", in_flag, norm_target, *base_tokens]
+        if clean_header and ":" in clean_header and "--header" not in base_tokens:
+            h_name, h_val = clean_header.split(":", 1)
+            argv.extend(["--header", h_name.strip(), h_val.strip()])
+
+    elif tool_key == "graphql-cop":
+        argv = ["graphql-cop", "-t", norm_target, *base_tokens]
+        if clean_header and "-H" not in base_tokens:
+            if ":" in clean_header and not clean_header.startswith("{"):
+                h_name, h_val = clean_header.split(":", 1)
+                hdr_json = json.dumps({h_name.strip(): h_val.strip()})
+            else:
+                hdr_json = clean_header
+            argv.extend(["-H", hdr_json])
+
+    elif tool_key == "schemathesis":
+        argv = ["schemathesis", "run", norm_target, *base_tokens]
+        if clean_header and "-H" not in base_tokens and "--header" not in base_tokens:
+            argv.extend(["-H", clean_header])
+
+    elif tool_key == "semgrep":
+        argv = ["semgrep", "scan", *base_tokens, norm_target]
+
+    elif tool_key == "gitleaks":
+        tokens = list(base_tokens)
+        sub = "git" if gitleaks_is_git else "dir"
+        if tokens and tokens[0] in ("git", "dir", "detect"):
+            sub = tokens.pop(0)
+        argv = ["gitleaks", sub, norm_target, *tokens]
+
+    elif tool_key == "grype":
+        grype_target = norm_target
+        if grype_target.startswith(("/", "./", "../")) and not grype_target.startswith("dir:"):
+            grype_target = f"dir:{grype_target}"
+        argv = ["grype", grype_target, *base_tokens]
+
+    elif tool_key == "osv-scanner":
+        argv = ["osv-scanner", "scan", "source", *base_tokens, norm_target]
+
+    elif tool_key == "cloudfox":
+        tokens = list(base_tokens)
+        prov = norm_target.lower() if norm_target.lower() in ("aws", "azure", "gcp") else ""
+        if tokens and tokens[0].lower() in ("aws", "azure", "gcp"):
+            if prov and prov != tokens[0].lower():
+                tokens[0] = prov
+                # Azure does not support all-checks subcommand; default to inventory -o all
+                if prov == "azure" and len(tokens) > 1 and tokens[1] == "all-checks":
+                    tokens[1] = "inventory"
+                    if "-o" in tokens:
+                        oi = tokens.index("-o")
+                        if oi + 1 < len(tokens):
+                            tokens[oi + 1] = "all"
+                elif prov == "gcp":
+                    tokens = [t for idx, t in enumerate(tokens) if not (t == "-o" or (idx > 0 and tokens[idx - 1] == "-o"))]
+        else:
+            sel = prov or "aws"
+            sub = "inventory" if sel == "azure" else "all-checks"
+            tokens = [sel, sub, *tokens]
+        c_prof = (cloud_profile or "").strip()
+        if c_prof and tokens and tokens[0] == "aws" and "--profile" not in tokens and "-p" not in tokens:
+            tokens.extend(["--profile", c_prof])
+        argv = ["cloudfox", *tokens]
+
+    elif tool_key == "kubescape":
+        tokens = list(base_tokens)
+        is_cluster_scan = norm_target.lower() in ("cluster", "k8s", "kubernetes", "current-context")
+        ctx = (kube_context or "").strip()
+        if is_cluster_scan:
+            if ctx and "--kube-context" not in tokens:
+                tokens.extend(["--kube-context", ctx])
+            if "--output" in tokens and "/tmp/kubescape_report.json" in tokens:
+                tokens[tokens.index("/tmp/kubescape_report.json")] = "/tmp/kubescape_cluster_report.json"
+                report_paths = ["/tmp/kubescape_cluster_report.json"]
+            argv = ["kubescape", "scan", *tokens]
+        else:
+            argv = ["kubescape", "scan", norm_target, *tokens]
+
+    elif tool_key == "amass":
+        # Amass v5.1.1 active brute-force via Assetnote DNS wordlist + amass subs IP/source dump.
+        # Note: -src and -ip are not supported on v5.1.1 `amass enum`; `amass subs -show -ip` exports IPs + summary.
+        tokens = [t for t in base_tokens if t not in ("-src", "-ip", "-o")]
+        if tokens and tokens[0] == "enum":
+            tokens = tokens[1:]
+        if "-d" not in tokens:
+            enum_flags = [*tokens]
+        else:
+            # Strip duplicate -d value if user supplied one and use positional $1 cleanly
+            enum_flags = []
+            skip_next = False
+            for tok in tokens:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if tok == "-d":
+                    skip_next = True
+                    continue
+                enum_flags.append(tok)
+        if "-nocolor" not in enum_flags:
+            enum_flags.append("-nocolor")
+        script = (
+            'domain="$1"; shift; '
+            'mkdir -p /root/.config/amass && rm -f /tmp/amass_out.txt /tmp/amass_subs_raw.txt /tmp/amass_enum.log /root/.config/amass/amass_enum.log; '
+            'amass enum -d "$domain" "$@" </dev/null >/dev/null; rc=$?; '
+            '[ -f /root/.config/amass/amass_enum.log ] && cp /root/.config/amass/amass_enum.log /tmp/amass_enum.log 2>/dev/null || '
+            '{ latest_log=$(ls -t /root/.config/amass/session-*.log 2>/dev/null | head -n 1); [ -n "$latest_log" ] && [ -s "$latest_log" ] && cp "$latest_log" /tmp/amass_enum.log 2>/dev/null || true; }; '
+            'amass subs -d "$domain" -show -ip -nocolor -o /tmp/amass_subs_raw.txt >/dev/null 2>&1 || true; '
+            'if command -v amass-post >/dev/null 2>&1; then '
+            'amass-post "$domain" /tmp/amass_out.txt /tmp/amass_subs_raw.txt /tmp/amass_enum.log /usr/share/wordlists/dns/assetnote-dns.txt 2>/dev/null || true; '
+            'else mv -f /tmp/amass_subs_raw.txt /tmp/amass_out.txt 2>/dev/null || true; fi; '
+            'rm -f /tmp/amass_subs_raw.txt; '
+            '[ -s /tmp/amass_out.txt ] && cat /tmp/amass_out.txt; '
+            "pkill -f '[a]mass engine' 2>/dev/null || true; "
+            'exit $rc'
+        )
+        argv = ["sh", "-c", script, "_", norm_target, *enum_flags]
+        report_paths = ["/tmp/amass_out.txt", "/tmp/amass_enum.log"]
+
+    else:
+        argv = [tool.strip(), *base_tokens, norm_target]
+
+    # Collect dynamic report paths from actual argv (--output, -o, --json_out, --report-path, --output-file, --file, --outdir, --report-json-path, --logfile)
+    parsed_reports: list[str] = []
+    for idx, tok in enumerate(argv):
+        if tok.startswith(("--json_out=", "--output=", "--report-path=", "--output-file=", "--file=", "--outdir=", "--report-json-path=", "--logfile=")):
+            val = tok.split("=", 1)[1]
+            if val.startswith("/tmp/") and val not in parsed_reports:
+                parsed_reports.append(val)
+        elif tok in ("-o", "--output", "-r", "--report-path", "--output-file", "--file", "--outdir", "--report-json-path", "--sarif-output", "--logfile") and idx + 1 < len(argv):
+            val = argv[idx + 1]
+            if val.startswith("/tmp/") and val not in parsed_reports:
+                parsed_reports.append(val)
+
+    return {
+        "argv": argv,
+        "shell": False,
+        "command_display": shlex.join(argv),
+        "report_paths": parsed_reports or report_paths,
+        "is_info_only": False,
+    }
+
+
+def collect_report_payload_on_kali(report_paths: list[str], fallback_stdout: str = "") -> str:
+    """Read generated JSON/report file(s) inside /tmp/ in sentinel_kali for structured parsing."""
+    for rpath in report_paths or []:
+        try:
+            norm = validate_kali_tmp_path(rpath)
+        except ValueError:
+            continue
+        # Only read direct JSON/log files (if directory like /tmp/inql_out, inspect contained .json)
+        probe_files = [norm] if norm.endswith((".json", ".sarif", ".log", ".txt")) else []
+        if not probe_files:
+            listed = list_kali_output_files([norm])
+            probe_files = [str(f["path"]) for f in listed if str(f.get("path", "")).endswith((".json", ".sarif"))][:3]
+        for pf in probe_files:
+            try:
+                fobj = read_kali_output_file(pf, max_bytes=2 * 1024 * 1024)
+                txt = (fobj.get("text") or "").strip()
+                if txt:
+                    return txt
+            except Exception:
+                continue
+    return fallback_stdout
+
+
+def inspect_kali_tool_environment(tool_name: str, target_path: str = "") -> dict[str, object]:
+    """Check runtime prerequisites inside sentinel_kali (git repo detection, AWS/Azure/GCP creds, kubectl context)."""
+    tk = (tool_name or "").strip().lower()
+    if tk == "gitleaks" and target_path.startswith(("/", "./")):
+        res = run_tool_on_kali(["test", "-d", f"{target_path.rstrip('/')}/.git"], timeout=5)
+        return {"is_git": res.get("returncode") == 0}
+    if tk == "cloudfox":
+        res = run_tool_on_kali(
+            'sh -c \'echo "AWS_CREDS=$([ -s /root/.aws/credentials ] || [ -n "$AWS_ACCESS_KEY_ID" ] && echo 1 || echo 0) '
+            'AZURE_CREDS=$([ -d /root/.azure ] || [ -n "$AZURE_CLIENT_ID" ] && echo 1 || echo 0) '
+            'GCP_CREDS=$([ -d /root/.config/gcloud ] || [ -n "$GOOGLE_APPLICATION_CREDENTIALS" ] && echo 1 || echo 0)"\'',
+            timeout=5,
+        )
+        out = res.get("stdout") or ""
+        return {
+            "aws": "AWS_CREDS=1" in out,
+            "azure": "AZURE_CREDS=1" in out,
+            "gcp": "GCP_CREDS=1" in out,
+        }
+    if tk == "kubescape":
+        res = run_tool_on_kali(
+            'sh -c \'if command -v kubectl >/dev/null 2>&1; then kubectl config current-context 2>/dev/null || true; '
+            'elif [ -f /root/.kube/config ]; then grep -m1 "current-context:" /root/.kube/config | awk "{print \\$2}"; fi\'',
+            timeout=5,
+        )
+        ctx = (res.get("stdout") or "").strip()
+        return {"kube_context": ctx}
+    return {}
 
 
 def _run_file_tool_on_target(norm_target: str, safe_target: str, cmd_prefix: str) -> str:
@@ -237,20 +727,8 @@ def build_kali_command(tool: str, target: str, extra_args: str = "") -> str:
         return f"sh -c {shlex.quote(inner)}"
 
     if tool_key == "amass":
-        extra_tokens = extra.split()
-        extra_flags = extra if extra else "-active -brute -oA /tmp/amass_out"
-        if "-nocolor" not in extra_tokens:
-            extra_flags = f"-nocolor {extra_flags}".strip()
-        if "-timeout" not in extra_tokens:
-            extra_flags = f"-timeout 3 {extra_flags}".strip()
-        if extra.startswith("enum "):
-            amass_cmd = " ".join(f"amass {extra_flags} {safe_target}".split())
-        elif "-d " in extra or "-d" in extra_tokens:
-            amass_cmd = " ".join(f"amass enum {extra_flags} {safe_target}".split())
-        else:
-            amass_cmd = " ".join(f"amass enum -d {safe_target} {extra_flags}".split())
-        inner = f"{amass_cmd}; rc=$?; pkill -f '[a]mass engine' 2>/dev/null || true; exit $rc"
-        return f"sh -c {shlex.quote(inner)}"
+        spec = build_kali_command_spec("amass", target, extra, profile="default")
+        return str(spec["command_display"])
 
     if tool_key == "subfinder":
         flags = extra if extra else "-all -silent -o /tmp/subfinder_out.txt"
@@ -499,121 +977,9 @@ def build_kali_command(tool: str, target: str, extra_args: str = "") -> str:
         )
         return f"sh -c {shlex.quote(inner)}"
 
-    if tool_key == "wapiti":
-        extra_tokens = extra.split()
-        if any(tok in ("-h", "--help", "--version", "--list-modules") for tok in extra_tokens):
-            return " ".join(f"wapiti {extra}".split())
-        flags = extra if extra else "--flush-session --no-bugreport -d 2 -f json -o /tmp/wapiti_out.json"
-        if "-o " not in flags and "--output" not in flags and "-f " not in flags:
-            flags = f"{flags} -f json -o /tmp/wapiti_out.json"
-        run_cmd = " ".join(f"wapiti -u {safe_target} {flags}".split())
-        if "/tmp/wapiti_out.json" in flags:
-            inner = f"rm -f /tmp/wapiti_out.json; {run_cmd}; rc=$?; [ -s /tmp/wapiti_out.json ] && head -c 100000 /tmp/wapiti_out.json; exit $rc"
-            return f"sh -c {shlex.quote(inner)}"
-        return run_cmd
-
-    if tool_key == "sslyze":
-        extra_tokens = extra.split()
-        if any(tok in ("-h", "--help") for tok in extra_tokens):
-            return f"sslyze {extra}".strip()
-        host_port = norm_target
-        if "://" in host_port:
-            parsed = urlparse(host_port)
-            port = parsed.port or (443 if parsed.scheme.lower() == "https" else 443)
-            host_port = f"{parsed.hostname or host_port}:{port}"
-        elif ":" not in host_port:
-            host_port = f"{host_port}:443"
-        flags = extra if extra else "--json_out=- --quiet"
-        return " ".join(f"sslyze {flags} {shlex.quote(host_port)}".split())
-
-    if tool_key == "ssrfmap":
-        extra_tokens = extra.split()
-        if any(tok in ("-h", "--help") for tok in extra_tokens):
-            return f"ssrfmap {extra}".strip()
-        if "-r " in extra and "-p " in extra:
-            return " ".join(f"ssrfmap {extra}".split())
-        flags = extra if extra else "-m readfiles"
-        return " ".join(f"ssrfmap -r {safe_target} -p url {flags}".split())
-
-    if tool_key == "kiterunner":
-        extra_tokens = extra.split()
-        if any(tok in ("-h", "--help", "help", "version") for tok in extra_tokens):
-            return f"kr {extra}".strip()
-        if extra_tokens and extra_tokens[0] in ("scan", "brute"):
-            return " ".join(f"kr {extra_tokens[0]} {safe_target} {' '.join(extra_tokens[1:])}".split())
-        flags = extra if extra else "-w /usr/share/seclists/Discovery/Web-Content/api/api-endpoints.txt -d 0 -x 10 -o json -q"
-        return " ".join(f"kr brute {safe_target} {flags}".split())
-
-    if tool_key == "inql":
-        extra_tokens = extra.split()
-        if any(tok in ("-h", "--help") for tok in extra_tokens):
-            return f"inql {extra}".strip()
-        flags = extra if extra else "--no-generate-html --no-generate-queries -o /tmp/inql_out"
-        if norm_target.endswith(".json") or norm_target.startswith("/"):
-            return " ".join(f"inql -f {safe_target} {flags}".split())
-        return " ".join(f"inql -t {safe_target} {flags}".split())
-
-    if tool_key == "graphql-cop":
-        extra_tokens = extra.split()
-        if any(tok in ("-h", "--help", "-l", "--list-tests") for tok in extra_tokens):
-            return f"graphql-cop {extra}".strip()
-        flags = extra if extra else "-o json"
-        return " ".join(f"graphql-cop -t {safe_target} {flags}".split())
-
-    if tool_key == "schemathesis":
-        extra_tokens = extra.split()
-        if any(tok in ("-h", "--help", "--version") for tok in extra_tokens):
-            return f"schemathesis {extra}".strip()
-        flags = extra if extra else "--checks all --rate-limit 60/m"
-        return " ".join(f"schemathesis run {safe_target} {flags}".split())
-
-    if tool_key == "semgrep":
-        extra_tokens = extra.split()
-        if any(tok in ("-h", "--help", "--version") for tok in extra_tokens):
-            return f"semgrep {extra}".strip()
-        flags = extra if extra else "--config auto --json --quiet"
-        return " ".join(f"semgrep scan {flags} {safe_target}".split())
-
-    if tool_key == "gitleaks":
-        extra_tokens = extra.split()
-        if any(tok in ("-h", "--help", "version") for tok in extra_tokens):
-            return f"gitleaks {extra}".strip()
-        flags = extra if extra else "--no-git --redact=100 -f json -r -"
-        return " ".join(f"gitleaks detect -s {safe_target} {flags}".split())
-
-    if tool_key == "grype":
-        extra_tokens = extra.split()
-        if any(tok in ("-h", "--help", "version") for tok in extra_tokens):
-            return f"grype {extra}".strip()
-        flags = extra if extra else "-o json -q"
-        return " ".join(f"grype {safe_target} {flags}".split())
-
-    if tool_key == "osv-scanner":
-        extra_tokens = extra.split()
-        if any(tok in ("-h", "--help", "--version") for tok in extra_tokens):
-            return f"osv-scanner {extra}".strip()
-        flags = extra if extra else "-r -f json"
-        return " ".join(f"osv-scanner scan source {flags} {safe_target}".split())
-
-    if tool_key == "cloudfox":
-        extra_tokens = extra.split()
-        if any(tok in ("-h", "--help", "-v", "--version") for tok in extra_tokens):
-            return f"cloudfox {extra}".strip()
-        providers = ("aws", "azure", "gcp")
-        if extra_tokens and extra_tokens[0].lower() in providers:
-            return " ".join(f"cloudfox {extra}".split())
-        if norm_target.lower() in providers:
-            flags = extra if extra else "all-checks"
-            return " ".join(f"cloudfox {norm_target.lower()} {flags}".split())
-        flags = extra if extra else "all-checks"
-        return " ".join(f"cloudfox aws {flags}".split())
-
-    if tool_key == "kubescape":
-        extra_tokens = extra.split()
-        if any(tok in ("-h", "--help", "version") for tok in extra_tokens):
-            return f"kubescape {extra}".strip()
-        flags = extra if extra else "-f json"
-        return " ".join(f"kubescape scan {safe_target} {flags}".split())
+    if tool_key in ADVANCED_TOOL_PROFILES:
+        spec = build_kali_command_spec(tool, target, extra_args)
+        return str(spec["command_display"])
 
     # ------------------------------------------------------------------
     # Authentication & Password Security
@@ -1534,8 +1900,16 @@ print(json.dumps(files[:200]))
         return []
 
 
-def read_kali_output_file(file_path: str, max_bytes: int = 2_000_000) -> dict[str, object]:
-    """Safely read a generated `/tmp/...` output file from sentinel_kali for view or download."""
+def read_kali_output_file(
+    file_path: str,
+    max_bytes: int = 50_000_000,
+    preview_bytes: int | None = None,
+) -> dict[str, object]:
+    """Safely read a generated `/tmp/...` output file from sentinel_kali for view or download.
+
+    When `preview_bytes` is set and the file exceeds `preview_bytes`, reads the leading
+    `preview_bytes` slice and sets `truncated=True` instead of failing with HTTP 400.
+    """
     import base64
 
     norm_path = validate_kali_tmp_path(file_path)
@@ -1548,6 +1922,7 @@ import base64, json, os, sys
 req = json.loads(sys.stdin.read())
 target = req["path"]
 max_bytes = int(req["max_bytes"])
+preview_bytes = req.get("preview_bytes")
 real = os.path.realpath(target)
 if not real.startswith("/tmp/"):
     print(json.dumps({"error": "FORBIDDEN_PATH"}))
@@ -1559,23 +1934,29 @@ size = os.path.getsize(real)
 if size > max_bytes:
     print(json.dumps({"error": "TOO_LARGE", "size": size}))
     sys.exit(0)
+truncated = False
+read_len = size
+if preview_bytes is not None and size > int(preview_bytes):
+    read_len = int(preview_bytes)
+    truncated = True
 with open(real, "rb") as fh:
-    raw = fh.read()
+    raw = fh.read(read_len)
 print(json.dumps({
     "path": real,
     "name": os.path.basename(real),
-    "size": len(raw),
+    "size": size,
+    "truncated": truncated,
     "b64": base64.b64encode(raw).decode("ascii"),
 }))
 """
     b64_code = base64.b64encode(read_code.encode("utf-8")).decode("ascii")
     b64_req = base64.b64encode(
-        json.dumps({"path": norm_path, "max_bytes": max_bytes}).encode("utf-8")
+        json.dumps({"path": norm_path, "max_bytes": max_bytes, "preview_bytes": preview_bytes}).encode("utf-8")
     ).decode("ascii")
     cmd = (
         f"python3 -c {shlex.quote(f'import base64, io, sys; sys.stdin=io.StringIO(base64.b64decode(\"{b64_req}\").decode()); exec(base64.b64decode(\"{b64_code}\").decode())')}"
     )
-    res = run_tool_on_kali(cmd, timeout=15)
+    res = run_tool_on_kali(cmd, timeout=30)
     raw_out = (res.get("stdout") or "").strip()
     if not raw_out:
         raise RuntimeError(res.get("stderr") or "Failed to read file from sentinel_kali.")
@@ -1605,6 +1986,7 @@ print(json.dumps({
         "path": str(payload["path"]),
         "name": name,
         "size": int(payload["size"]),
+        "truncated": bool(payload.get("truncated")),
         "mime_type": mime_type,
         "is_html": ext in (".html", ".htm"),
         "is_json": ext in (".json", ".jsonl"),

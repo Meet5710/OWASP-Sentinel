@@ -989,6 +989,12 @@ export const api = {
       target: string;
       tool: string;
       extra_args?: string;
+      profile?: 'default' | 'deep' | 'custom';
+      auth_header?: string;
+      cookie?: string;
+      ssrf_param?: string;
+      kube_context?: string;
+      cloud_profile?: string;
     },
     backendBaseUrl?: string,
   ): Promise<{
@@ -1002,6 +1008,19 @@ export const api = {
     timestamp: string;
     tool_available: boolean;
     findings_saved?: number;
+    tool_id?: number;
+    tool_version?: string;
+    profile?: string;
+    start_time?: string;
+    end_time?: string;
+    execution_status?: string;
+    findings_preview?: Array<{
+      title: string;
+      severity: string;
+      status: string;
+      issue_category: string;
+      owasp_2025: string;
+    }>;
     output_files?: Array<{
       path: string;
       name: string;
@@ -1016,6 +1035,54 @@ export const api = {
         method: 'POST',
         body: JSON.stringify(data),
       },
+      backendBaseUrl,
+    );
+  },
+
+  async startKaliToolAsync(
+    data: {
+      target: string;
+      tool: string;
+      extra_args?: string;
+      profile?: 'default' | 'deep' | 'custom';
+      auth_header?: string;
+      cookie?: string;
+      ssrf_param?: string;
+      kube_context?: string;
+      cloud_profile?: string;
+    },
+    backendBaseUrl?: string,
+  ): Promise<{
+    job_id: string;
+    tool: string;
+    tool_id?: number;
+    tool_version?: string;
+    profile?: string;
+    command_ran: string;
+    start_time: string;
+    status: string;
+  }> {
+    return kaliRequest(
+      '/kali/execute-async',
+      {
+        method: 'POST',
+        body: JSON.stringify(data),
+      },
+      backendBaseUrl,
+    );
+  },
+
+  async getKaliJobStatus(jobId: string, backendBaseUrl?: string): Promise<any> {
+    return kaliRequest(`/kali/jobs/${encodeURIComponent(jobId)}`, {}, backendBaseUrl);
+  },
+
+  async cancelKaliJob(
+    jobId: string,
+    backendBaseUrl?: string,
+  ): Promise<{ job_id: string; cancelled: boolean; status: string }> {
+    return kaliRequest(
+      `/kali/jobs/${encodeURIComponent(jobId)}/cancel`,
+      { method: 'POST' },
       backendBaseUrl,
     );
   },
@@ -1285,6 +1352,7 @@ export const api = {
     path: string;
     name: string;
     size: number;
+    truncated?: boolean;
     mime_type: string;
     is_html: boolean;
     is_json: boolean;
@@ -1310,17 +1378,26 @@ export const api = {
       headers: { 'ngrok-skip-browser-warning': 'true' },
     });
     if (!resp.ok) {
-      throw new Error(`Download failed (${resp.status})`);
+      let detail = `Download failed (${resp.status})`;
+      try {
+        const errJson = await resp.json();
+        if (typeof errJson?.detail === 'string') detail = errJson.detail;
+      } catch {
+        // ignore non-JSON body
+      }
+      throw new Error(detail);
     }
     const blob = await resp.blob();
     const blobUrl = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = blobUrl;
     a.download = fileName || filePath.split('/').pop() || 'kali_output.txt';
+    a.style.display = 'none';
     document.body.appendChild(a);
     a.click();
-    a.remove();
-    URL.revokeObjectURL(blobUrl);
+    document.body.removeChild(a);
+    // Defer revoking blob URL so browser completes asynchronous disk write cleanly
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
   },
 };
 
