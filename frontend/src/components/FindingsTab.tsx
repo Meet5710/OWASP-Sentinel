@@ -21,6 +21,7 @@ import {
   ChevronRight,
 } from 'lucide-react';
 import type { Finding, AuthorizedAsset } from '../types/api';
+import type { ActiveTab } from './Sidebar';
 import { api } from '../services/api';
 import { FindingDetailModal } from './FindingDetailModal';
 import { ScanTerminalModal } from './ScanTerminalModal';
@@ -42,6 +43,7 @@ interface FindingsTabProps {
   scanStatusMessage?: string | null;
   latestScanRunInfo?: { scanId: string; targetId: string; time: string; count: number } | null;
   onTriggerScan?: (assetId: string) => Promise<void>;
+  onNavigateToTab?: (tab: ActiveTab) => void;
 }
 
 export const FindingsTab: React.FC<FindingsTabProps> = ({
@@ -54,6 +56,7 @@ export const FindingsTab: React.FC<FindingsTabProps> = ({
   scanStatusMessage: externalScanStatusMsg,
   latestScanRunInfo: externalScanRunInfo,
   onTriggerScan,
+  onNavigateToTab,
 }) => {
   // Group and merge duplicate findings on the same target sharing technical_issue_type
   const consolidatedFindings = useMemo(() => {
@@ -179,20 +182,10 @@ export const FindingsTab: React.FC<FindingsTabProps> = ({
     ? externalScanRunInfo
     : localScanRunInfo;
 
-  // Synchronize when selectedTargetId changes from parent
+  // Synchronize when selectedTargetId changes from parent (e.g. scan completion redirect or sidebar navigation)
   useEffect(() => {
-    if (selectedTargetId) {
-      const hasFindings = consolidatedFindings.some((f) => f.target_id === selectedTargetId);
-      if (hasFindings) {
-        setFilterTarget(selectedTargetId);
-      } else {
-        // Fallback to all targets if selected target has 0 findings so findings are visible
-        setFilterTarget('');
-      }
-    } else {
-      setFilterTarget('');
-    }
-  }, [selectedTargetId, consolidatedFindings]);
+    setFilterTarget(selectedTargetId || '');
+  }, [selectedTargetId]);
 
   // Ensure scroll is at the top when FindingsTab is displayed
   useEffect(() => {
@@ -216,24 +209,9 @@ export const FindingsTab: React.FC<FindingsTabProps> = ({
     if (!assetId || assetId === '__ALL__') return;
     if (onTriggerScan) {
       await onTriggerScan(assetId);
-    } else {
-      const targetAsset = assets.find((a) => a.id === assetId);
-      setLocalIsScanning(true);
-      setLocalScanStatusMsg(`Running natural live scan from scratch against ${targetAsset?.canonical_url || 'target'} across all 19 OWASP detection rules...`);
-      try {
-        const scanJob = await api.triggerScan(assetId);
-        await onRefreshData();
-        setLocalScanRunInfo({
-          scanId: scanJob.id,
-          time: new Date().toLocaleTimeString(),
-          count: scanJob.failed_checks ?? 0,
-        });
-      } catch (err: any) {
-        console.error('Scan execution error:', err);
-      } finally {
-        setLocalIsScanning(false);
-        setLocalScanStatusMsg(null);
-      }
+    } else if (onNavigateToTab) {
+      // Scanning is exclusively routed through the Kali Pentester tab
+      onNavigateToTab('kali_pentester');
     }
   };
 
@@ -264,9 +242,11 @@ export const FindingsTab: React.FC<FindingsTabProps> = ({
     return false;
   }, [assets]);
 
-  // Filter Logic: Filter from consolidated findings
-  const filteredFindings = consolidatedFindings.filter((f) => {
-    if (filterTarget && filterTarget !== '__ALL__' && !isFindingForAsset(f, filterTarget)) return false;
+  // Filter Logic: Require explicit target selection (specific asset or __ALL__) before displaying findings
+  const filteredFindings = !filterTarget
+    ? []
+    : consolidatedFindings.filter((f) => {
+        if (filterTarget !== '__ALL__' && !isFindingForAsset(f, filterTarget)) return false;
     if (filterSeverity && f.severity !== filterSeverity) return false;
     if (filterStatus && f.validation_status !== filterStatus) return false;
 
@@ -482,13 +462,17 @@ export const FindingsTab: React.FC<FindingsTabProps> = ({
             <div className="flex items-center space-x-2 self-start sm:self-auto">
               <button
                 type="button"
-                onClick={() => executeFreshTargetScan(activeTargetAsset.id)}
+                onClick={() =>
+                  onNavigateToTab
+                    ? onNavigateToTab('kali_pentester')
+                    : executeFreshTargetScan(activeTargetAsset.id)
+                }
                 disabled={isScanningTarget}
                 className="liquid-glass-btn-primary px-3 py-1.5 text-white rounded-xl text-xs font-semibold flex items-center space-x-1.5 cursor-pointer shadow-md disabled:opacity-50"
-                title="Execute natural live assessment scan from scratch"
+                title="Scan this target using the Kali Pentester & OWASP Pipeline"
               >
-                <RefreshCw className={`w-3.5 h-3.5 text-cyan-200 ${isScanningTarget ? 'animate-spin' : ''}`} />
-                <span>{isScanningTarget ? 'Scanning...' : '⚡ Re-Scan from Scratch'}</span>
+                <Terminal className="w-3.5 h-3.5 text-green-300" />
+                <span>Scan in Kali Pentester</span>
               </button>
               <button
                 type="button"
@@ -530,7 +514,10 @@ export const FindingsTab: React.FC<FindingsTabProps> = ({
               disabled={isScanningTarget}
               className="w-full liquid-glass-input rounded-xl p-2.5 text-xs text-slate-900 dark:text-white font-medium shadow-sm"
             >
-              <option value="" className="bg-white dark:bg-slate-900 text-cyan-800 dark:text-cyan-300 font-semibold">
+              <option value="" className="bg-white dark:bg-slate-900 text-slate-500 dark:text-slate-400 font-semibold">
+                -- Select Target to View Findings --
+              </option>
+              <option value="__ALL__" className="bg-white dark:bg-slate-900 text-cyan-800 dark:text-cyan-300 font-semibold">
                 -- All Authorized Targets ({consolidatedFindings.length} findings) --
               </option>
               {assets
@@ -744,19 +731,13 @@ export const FindingsTab: React.FC<FindingsTabProps> = ({
                         <div className="font-semibold text-slate-900 dark:text-white leading-snug line-clamp-2">{cleanBugTitle(finding.title)}</div>
                         {(() => {
                           const ev = finding.evidence || {};
-                          let scripts: string[] = [];
-                          if (Array.isArray(ev.contributing_scripts) && ev.contributing_scripts.length > 0) {
-                            scripts = ev.contributing_scripts;
-                          } else if (ev.script_name) {
-                            scripts = [ev.script_name];
-                          } else {
-                            const r = String(finding.rule_id || (finding as any).detection_rule_id || '');
-                            if (r.startsWith('KALI:PRACTICE:')) {
-                              let clean = r.replace('KALI:PRACTICE:', '').toLowerCase().replace(/_mime$/, '');
-                              if (clean.endsWith('_py')) clean = clean.slice(0, -3) + '.py';
-                              scripts = [clean.replace(/_/g, '-')];
-                            }
-                          }
+                          const tools: string[] = Array.isArray(ev.contributing_tools) && ev.contributing_tools.length > 0
+                            ? ev.contributing_tools
+                            : Array.isArray(ev.contributing_scripts) && ev.contributing_scripts.length > 0
+                            ? ev.contributing_scripts
+                            : ev.primary_tool
+                            ? [ev.primary_tool]
+                            : [];
 
                           return (
                             <div className="flex flex-wrap items-center gap-1 mt-1">
@@ -764,28 +745,28 @@ export const FindingsTab: React.FC<FindingsTabProps> = ({
                                 {finding.technical_issue_type}
                               </span>
 
-                              {scripts.length > 0 ? (
+                              {tools.length > 0 ? (
                                 <div className="flex flex-wrap items-center gap-1">
                                   <span className="text-[9px] text-cyan-700 dark:text-cyan-400 font-sans font-semibold flex items-center gap-0.5 mr-0.5">
                                     <Terminal className="w-2.5 h-2.5 text-cyan-600 dark:text-cyan-400 shrink-0" />
                                     <span>Detected by:</span>
                                   </span>
-                                  {scripts.slice(0, 2).map((scriptName) => (
+                                  {tools.slice(0, 3).map((toolName) => (
                                     <span
-                                      key={scriptName}
-                                      className="inline-flex items-center px-1.5 py-0.5 rounded font-sans text-[9px] font-semibold bg-emerald-500/10 dark:bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border border-emerald-500/30 dark:border-emerald-500/35 shadow-sm"
-                                      title={`Vulnerability confirmed by Kali script: Practice_Scripts/${scriptName}`}
+                                      key={toolName}
+                                      className="inline-flex items-center px-1.5 py-0.5 rounded font-mono text-[9px] font-semibold bg-emerald-500/10 dark:bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border border-emerald-500/30 dark:border-emerald-500/35 shadow-sm"
+                                      title={`Vulnerability verified by Kali tool: ${toolName}`}
                                     >
                                       <FileCode className="w-2.5 h-2.5 mr-1 text-emerald-400 shrink-0" />
-                                      {scriptName}
+                                      {toolName}
                                     </span>
                                   ))}
-                                  {scripts.length > 2 && (
+                                  {tools.length > 3 && (
                                     <span
                                       className="text-[9px] text-slate-500 dark:text-slate-400 font-sans font-medium px-1 cursor-default"
-                                      title={scripts.slice(2).join(', ')}
+                                      title={tools.slice(3).join(', ')}
                                     >
-                                      +{scripts.length - 2} more
+                                      +{tools.length - 3} more
                                     </span>
                                   )}
                                 </div>
@@ -918,28 +899,34 @@ export const FindingsTab: React.FC<FindingsTabProps> = ({
                   <tr>
                     <td colSpan={7} className="py-14 text-center text-slate-500">
                       <ShieldAlert className="w-12 h-12 mx-auto mb-2.5 opacity-30 text-slate-400" />
-                      <p className="text-sm font-semibold text-slate-400">
-                        {activeTargetAsset
+                      <p className="text-sm font-semibold text-slate-700 dark:text-slate-300">
+                        {!filterTarget
+                          ? 'Select a target from Target Asset above to view its findings.'
+                          : activeTargetAsset
                           ? `No findings identified for ${activeTargetAsset.canonical_url}`
                           : 'No findings match the current criteria.'}
                       </p>
                       <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
-                        {activeTargetAsset
+                        {!filterTarget
+                          ? 'Choose a scanned target (or All Authorized Targets) from the Target Asset dropdown above to inspect discovered vulnerabilities and evidence.'
+                          : activeTargetAsset
                           ? 'Assessment checks ran cleanly or no vulnerabilities were flagged on this specific target.'
                           : 'Try adjusting the severity or status filters, or launch an assessment against an asset.'}
                       </p>
-                      <button
-                        onClick={() => {
-                          handleTargetChange('');
-                          setFilterSeverity('');
-                          setFilterStatus('');
-                          setFilterCategory('');
-                          setSearchQuery('');
-                        }}
-                        className="mt-3 px-3.5 py-1.5 liquid-glass-btn-secondary text-cyan-300 rounded-lg text-xs font-medium cursor-pointer"
-                      >
-                        Reset All Filters
-                      </button>
+                      {filterTarget && (
+                        <button
+                          onClick={() => {
+                            handleTargetChange('');
+                            setFilterSeverity('');
+                            setFilterStatus('');
+                            setFilterCategory('');
+                            setSearchQuery('');
+                          }}
+                          className="mt-3 px-3.5 py-1.5 liquid-glass-btn-secondary text-cyan-600 dark:text-cyan-300 rounded-lg text-xs font-medium cursor-pointer"
+                        >
+                          Reset Filters
+                        </button>
+                      )}
                     </td>
                   </tr>
                 )}

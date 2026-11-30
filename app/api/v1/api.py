@@ -12,6 +12,7 @@ from app.api.v1.endpoints import (
     health,
     history,
     kali,
+    owasp_v2,
     rules,
     scans,
     schedules,
@@ -41,3 +42,4 @@ api_router.include_router(rules.router, prefix="/rules", tags=["Detection Rules 
 api_router.include_router(taxonomy.router, prefix="/taxonomy", tags=["OWASP Intelligence & Taxonomy"])
 api_router.include_router(audit.router, prefix="/audit", tags=["Audit Log"])
 api_router.include_router(kali.router, prefix="/kali", tags=["Kali Pentester"])
+api_router.include_router(owasp_v2.router, prefix="/owasp-v2", tags=["OWASP Pipeline V2"])

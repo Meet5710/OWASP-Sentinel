@@ -340,6 +340,70 @@ export const api = {
     return request(`/findings/${findingId}`);
   },
 
+  async getFindingEvidence(findingId: string): Promise<{
+    finding_id: string;
+    scan_id: string;
+    v2_scan_id: string | null;
+    source_label: string;
+    target: {
+      id: string;
+      canonical_url: string;
+      host: string;
+      port: number | null;
+      scheme: string;
+      resolved_ips: string[];
+    };
+    scan_summary: {
+      status: string;
+      started_at: string | null;
+      completed_at: string | null;
+      duration_seconds: number;
+      total_tools_scanned: number;
+    };
+    affected_urls: string[];
+    primary_tool: string;
+    contributing_tools: string[];
+    tool_evidence_records: Array<{
+      execution_id?: string;
+      tool_name: string;
+      category?: string;
+      phase_number?: number;
+      phase_name?: string;
+      command?: string;
+      tool_version?: string;
+      target_used?: string;
+      status?: string;
+      exit_code?: number | null;
+      started_at?: string | null;
+      completed_at?: string | null;
+      duration_seconds?: number;
+      stdout_length?: number;
+      stdout?: string;
+      stderr?: string;
+      matched_excerpt?: string;
+    }>;
+    tools_scanned: Array<{
+      id?: string;
+      tool_name: string;
+      category?: string;
+      phase_number: number;
+      phase_name: string;
+      status: string;
+      command_display?: string;
+      duration_seconds: number;
+      exit_code?: number | null;
+      findings_extracted: number;
+      skip_reason?: string;
+    }>;
+    cves: string[];
+    cwes: string[];
+    matched_excerpt: string;
+    detection_mode: string;
+    raw_evidence: Record<string, any>;
+  }> {
+    return request(`/findings/${findingId}/evidence`);
+  },
+
   async updateFindingStatus(findingId: string, new_status: string, note: string, actor: string = 'Security Engineer'): Promise<Finding> {
     return request(`/findings/${findingId}/status`, {
       method: 'PATCH',
@@ -937,6 +1001,7 @@ export const api = {
     elapsed_seconds: number;
     timestamp: string;
     tool_available: boolean;
+    findings_saved?: number;
   }> {
     return kaliRequest(
       '/kali/execute',
@@ -961,6 +1026,7 @@ export const api = {
     elapsed_seconds: number;
     timestamp: string;
     tool_available: boolean;
+    findings_saved?: number;
   }> {
     return kaliRequest(
       '/kali/verify-all',
@@ -972,36 +1038,213 @@ export const api = {
     );
   },
 
-  async runFullOwaspPipeline(
+  // ---------------------------------------------------------------------------
+  // OWASP Pipeline V2 (Sequential 15-Phase Execution)
+  // ---------------------------------------------------------------------------
+
+  async startOwaspV2Scan(
     target: string,
+    allowIntrusive: boolean = true,
     backendBaseUrl?: string,
   ): Promise<{
     message: string;
     scan_id: string;
+    scan_job_id: string;
+    status: string;
   }> {
     return kaliRequest(
-      '/kali/full-pipeline-scan',
+      '/owasp-v2/scan',
       {
         method: 'POST',
-        body: JSON.stringify({ target }),
+        body: JSON.stringify({ target, allow_intrusive: allowIntrusive }),
       },
       backendBaseUrl,
     );
   },
 
-  async getFullOwaspPipelineStatus(
+  async getOwaspV2ScanStatus(
+    scanId: string,
+    backendBaseUrl?: string,
+  ): Promise<{
+    scan_id: string;
+    scan_job_id: string | null;
+    target_id?: string | null;
+    target: string;
+    status: string;
+    cancel_requested: boolean;
+    current_phase_number: number;
+    current_phase: string;
+    current_phase_title: string;
+    total_phases: number;
+    current_tool: string | null;
+    total_tools: number;
+    completed_tools: number;
+    waiting_tools: number;
+    failed_tools: number;
+    timeout_tools: number;
+    skipped_tools: number;
+    findings_count: number;
+    duration_seconds: number;
+    started_at: string | null;
+    completed_at: string | null;
+    error_message: string | null;
+    execution_summary: Record<string, any>;
+  }> {
+    return kaliRequest(`/owasp-v2/scan/${encodeURIComponent(scanId)}`, {}, backendBaseUrl);
+  },
+
+  async cancelOwaspV2Scan(
     scanId: string,
     backendBaseUrl?: string,
   ): Promise<{
     scan_id: string;
     status: string;
-    total_tools: number;
-    completed_tools: number;
-    current_tool: string;
-    findings_count: number;
-    error_message: string | null;
+    cancel_requested: boolean;
+    message: string;
   }> {
-    return kaliRequest(`/kali/full-pipeline-scan/${encodeURIComponent(scanId)}`, {}, backendBaseUrl);
+    return kaliRequest(
+      `/owasp-v2/scan/${encodeURIComponent(scanId)}/cancel`,
+      { method: 'POST' },
+      backendBaseUrl,
+    );
+  },
+
+  async skipOwaspV2Tool(
+    scanId: string,
+    toolName: string,
+    backendBaseUrl?: string,
+  ): Promise<{
+    scan_id: string;
+    tool_name: string;
+    skip_requested: boolean;
+    message: string;
+  }> {
+    return kaliRequest(
+      `/owasp-v2/scan/${encodeURIComponent(scanId)}/tool/${encodeURIComponent(toolName)}/skip`,
+      { method: 'POST' },
+      backendBaseUrl,
+    );
+  },
+
+  async getOwaspV2ScanTools(
+    scanId: string,
+    backendBaseUrl?: string,
+  ): Promise<{
+    scan_id: string;
+    count: number;
+    tools: Array<{
+      id: string;
+      tool_name: string;
+      category: string;
+      phase_number: number;
+      phase_name: string;
+      status: string;
+      command_display: string;
+      tool_version: string;
+      target_used: string;
+      duration_seconds: number;
+      exit_code: number | null;
+      timeout_seconds: number;
+      timeout_hit: boolean;
+      partial_results_preserved: boolean;
+      skip_reason: string;
+      error_message: string;
+      findings_extracted: number;
+      stdout_length: number;
+      stderr_length: number;
+    }>;
+  }> {
+    return kaliRequest(`/owasp-v2/scan/${encodeURIComponent(scanId)}/tools`, {}, backendBaseUrl);
+  },
+
+  async getOwaspV2ToolOutput(
+    scanId: string,
+    toolName: string,
+    backendBaseUrl?: string,
+  ): Promise<{
+    id: string;
+    scan_id: string;
+    tool_name: string;
+    phase_number: number;
+    phase_name: string;
+    status: string;
+    command_display: string;
+    tool_version: string;
+    target_used: string;
+    duration_seconds: number;
+    exit_code: number | null;
+    stdout: string;
+    stderr: string;
+    skip_reason: string;
+    error_message: string;
+  }> {
+    return kaliRequest(
+      `/owasp-v2/scan/${encodeURIComponent(scanId)}/tool/${encodeURIComponent(toolName)}`,
+      {},
+      backendBaseUrl,
+    );
+  },
+
+  async getOwaspV2Coverage(
+    edition: string = '2025',
+    scanId?: string,
+    backendBaseUrl?: string,
+  ): Promise<{
+    edition: string;
+    scan_id: string | null;
+    scan_status: string;
+    target?: string;
+    tool_execution_coverage: {
+      total_catalog_tools: number;
+      executed_tools_count: number;
+      failed_tools_count: number;
+      timeout_tools_count: number;
+      skipped_tools_count: number;
+      cancelled_tools_count: number;
+      applicable_attempted_count: number;
+      execution_completion_rate: number;
+    };
+    owasp_assessment_coverage: {
+      total_categories: number;
+      status_counts: Record<string, number>;
+      categories: Array<{
+        category_code: string;
+        category_title: string;
+        edition: string;
+        coverage_status:
+          | 'NOT_TESTED'
+          | 'TESTED_NO_FINDINGS'
+          | 'FINDINGS_DETECTED'
+          | 'PARTIALLY_TESTED'
+          | 'MANUAL_REVIEW_REQUIRED'
+          | 'TOOL_FAILED';
+        findings_count: number;
+        tools_completed: string[];
+        tools_failed: string[];
+        tools_timed_out: string[];
+        tools_skipped: string[];
+        manual_review_note: string;
+      }>;
+    };
+  }> {
+    const q = new URLSearchParams({ edition });
+    if (scanId) q.set('scan_id', scanId);
+    return kaliRequest(`/owasp-v2/coverage?${q.toString()}`, {}, backendBaseUrl);
+  },
+
+  async getOwaspV2Scans(limit: number = 50, backendBaseUrl?: string): Promise<any[]> {
+    return kaliRequest(`/owasp-v2/scans?limit=${limit}`, {}, backendBaseUrl);
+  },
+
+  async deleteOwaspV2Scan(
+    scanId: string,
+    backendBaseUrl?: string,
+  ): Promise<{ deleted: boolean; scan_id: string; target: string; message: string }> {
+    return kaliRequest(
+      `/owasp-v2/scan/${encodeURIComponent(scanId)}`,
+      { method: 'DELETE' },
+      backendBaseUrl,
+    );
   },
 };
 

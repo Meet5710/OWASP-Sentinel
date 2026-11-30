@@ -101,6 +101,7 @@ URL_TOOLS = {
     "testssl.sh",
     "zap-cli",
     "jwt-tool",
+    "xsrfprobe",
 }
 
 # Map catalog names to actual executable names inside the Kali environment.
@@ -173,7 +174,7 @@ def _run_file_tool_on_target(norm_target: str, safe_target: str, cmd_prefix: str
 
 
 def build_kali_command(tool: str, target: str, extra_args: str = "") -> str:
-    """Build a reliable, non-interactive command string for any of the 76 Kali tools."""
+    """Build a reliable, non-interactive command string for any of the 77 Kali tools."""
     tool_key = tool.strip().lower()
     norm_target = normalize_target_for_tool(tool_key, target)
     safe_target = shlex.quote(norm_target)
@@ -466,6 +467,29 @@ def build_kali_command(tool: str, target: str, extra_args: str = "") -> str:
 
     if tool_key == "zap-cli":
         return " ".join(f"zaproxy -cmd -quickurl {safe_target} -quickout /tmp/zap_report.html {extra}".split())
+
+    if tool_key == "xsrfprobe":
+        # Verified XSRFProbe v3.0.0 CLI flags; captures stdout plus generated JSON/output files under -o.
+        extra_tokens = extra.split()
+        if any(tok in ("-h", "--help", "--version") for tok in extra_tokens):
+            return " ".join(f"xsrfprobe {extra}".split())
+        flags = extra if extra else "--crawl --max-urls 200 --max-depth 5 --crawl-timeout 600 --delay 1 --json -vv -o /tmp/xsrfprobe_out"
+        if "-o " not in flags and "--output " not in flags:
+            flags = f"{flags} -o /tmp/xsrfprobe_out"
+        if "--json" not in flags:
+            flags = f"{flags} --json"
+        run_cmd = " ".join(f"xsrfprobe -u {safe_target} {flags}".split())
+        inner = (
+            "rm -rf /tmp/xsrfprobe_out && mkdir -p /tmp/xsrfprobe_out && "
+            f"{run_cmd}; rc=$?; "
+            "for jf in $(find /tmp/xsrfprobe_out -maxdepth 3 -type f -name '*.json' 2>/dev/null); do "
+            "echo ''; echo \"=== XSRFProbe JSON Report ($jf) ===\"; cat \"$jf\"; "
+            "done; "
+            "echo ''; echo '=== XSRFProbe Output Files ==='; "
+            "ls -la /tmp/xsrfprobe_out 2>/dev/null || true; "
+            "exit $rc"
+        )
+        return f"sh -c {shlex.quote(inner)}"
 
     # ------------------------------------------------------------------
     # Authentication & Password Security

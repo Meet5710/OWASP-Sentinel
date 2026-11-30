@@ -612,8 +612,8 @@ export const TargetAssessmentTab: React.FC<TargetAssessmentTabProps> = ({
         </div>
       </div>
 
-      {/* Kali Linux Interactive Assessment Terminal */}
-      <div id="kali-terminal-section" className="space-y-3 pt-2">
+      {/* Kali Linux Interactive Assessment Terminal — DISABLED (use Kali Pentester tab) */}
+      {false && <div id="kali-terminal-section" className="space-y-3 pt-2">
         <div className="flex items-center justify-between">
           <div>
             <h3 className="text-base font-bold text-slate-900 dark:text-white tracking-tight flex items-center space-x-2">
@@ -645,7 +645,7 @@ export const TargetAssessmentTab: React.FC<TargetAssessmentTabProps> = ({
             if (onSelectTarget) onSelectTarget(targetId);
           }}
         />
-      </div>
+      </div>}
 
       {/* Live Red-Team Scan Execution Terminal Console (Visible ONLY when user taps Scan on a target in asset inventory) */}
       <AnimatePresence>

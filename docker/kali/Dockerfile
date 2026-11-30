@@ -110,5 +110,12 @@ RUN ln -sf /usr/bin/testssl /usr/local/bin/testssl.sh && \
     python3 -c "p='/usr/local/bin/jwt_tool'; s=open(p).read().replace('allow_no_value=True', 'allow_no_value=True, delimiters=(\"=\",)'); s=s.replace(\"set this value to:\", \"set this value to\"); open(p,'w').write(s)" && \
     rm -rf /root/.jwt_tool
 
+# Tool #77: XSRFProbe (Official Kali APT package — CSRF/XSRF Audit Toolkit)
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+    xsrfprobe \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
 # Ensure standard Go & pipx tool directories are always on PATH
 ENV PATH="/usr/local/bin:/root/go/bin:/root/.local/bin:${PATH}"

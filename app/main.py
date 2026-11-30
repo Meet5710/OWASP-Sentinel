@@ -43,8 +43,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     with SessionLocal() as db:
         TaxonomyIngestionService.run_ingestion(db)
-        from app.services.seed_service import BaselineSeedService
-        BaselineSeedService.seed_baseline_findings(db)
+        # Baseline legacy findings auto-seeding disabled so OWASP Findings reflects
+        # only authentic findings discovered via Kali Pentester & OWASP Pipeline V2.
 
         # Reconcile orphaned Path Finder scans from prior server sessions
         stale_scans = db.scalars(

@@ -24,6 +24,7 @@ elif db_url.startswith("postgresql://") and not db_url.startswith("postgresql+")
 connect_args = {}
 if db_url.startswith("sqlite"):
     connect_args["check_same_thread"] = False
+    connect_args["timeout"] = 30
 
 engine = create_engine(
     db_url,
@@ -32,12 +33,14 @@ engine = create_engine(
 )
 
 
-# SQLite does not enforce foreign keys by default; enable PRAGMA foreign_keys=ON
+# SQLite does not enforce foreign keys by default; enable PRAGMA foreign_keys=ON + WAL mode
 @event.listens_for(Engine, "connect")
 def set_sqlite_pragma(dbapi_connection, connection_record):
     if isinstance(dbapi_connection, sqlite3.Connection):
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=30000")
         cursor.close()
 
 
@@ -55,6 +58,8 @@ def get_db() -> Generator[Session, None, None]:
 
 def init_db() -> None:
     """Create all database tables defined in the metadata and ensure PostgreSQL column definitions."""
+    import app.models.db  # noqa: F401 — ensure all ORM models including OWASPv2 are registered
+
     Base.metadata.create_all(bind=engine)
     if "postgres" in db_url:
         try:

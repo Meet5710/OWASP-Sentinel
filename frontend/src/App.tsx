@@ -4,10 +4,12 @@ import { Sidebar, type ActiveTab } from './components/Sidebar';
 import { Menu, Shield, Moon, Sun } from 'lucide-react';
 import { OverviewTab } from './components/OverviewTab';
 import { TargetAssessmentTab } from './components/TargetAssessmentTab';
-import { SubdomainFinderTab } from './components/SubdomainFinderTab';
-import { PathFinderTab } from './components/PathFinderTab';
+// SubdomainFinderTab and PathFinderTab are disabled — scanning via Kali Pentester only
+// import { SubdomainFinderTab } from './components/SubdomainFinderTab';
+// import { PathFinderTab } from './components/PathFinderTab';
 import { KaliPentesterTab } from './components/KaliPentesterTab';
 import { FindingsTab } from './components/FindingsTab';
+import { ScanHistoryTab } from './components/ScanHistoryTab';
 import { TaxonomyTab } from './components/TaxonomyTab';
 import { CoverageMatrixTab } from './components/CoverageMatrixTab';
 import { SchedulesTab } from './components/SchedulesTab';
@@ -229,54 +231,61 @@ export function App() {
 
       if (!existing) {
         const ev = { ...(f.evidence || {}) };
-        const scripts: string[] = Array.isArray(ev.contributing_scripts) && ev.contributing_scripts.length > 0
+        const rawTools: string[] = Array.isArray(ev.contributing_tools) && ev.contributing_tools.length > 0
+          ? [...ev.contributing_tools]
+          : Array.isArray(ev.contributing_scripts) && ev.contributing_scripts.length > 0
           ? [...ev.contributing_scripts]
-          : ev.script_name ? [ev.script_name] : [];
-
-        const r = String(f.rule_id || (f as any).detection_rule_id || '');
-        if (scripts.length === 0 && r.startsWith('KALI:PRACTICE:')) {
-          let clean = r.replace('KALI:PRACTICE:', '').toLowerCase().replace(/_mime$/, '');
-          if (clean.endsWith('_py')) clean = clean.slice(0, -3) + '.py';
-          scripts.push(clean.replace(/_/g, '-'));
-        }
+          : ev.primary_tool ? [ev.primary_tool] : [];
 
         grouped.set(key, {
           ...f,
           evidence: {
             ...ev,
-            contributing_scripts: scripts,
-            scripts_count: scripts.length,
+            contributing_tools: rawTools,
+            contributing_scripts: rawTools,
+            scripts_count: rawTools.length,
           },
         });
       } else {
         const existingEv = existing.evidence || {};
         const newEv = f.evidence || {};
 
-        const existingScripts: string[] = Array.isArray(existingEv.contributing_scripts) && existingEv.contributing_scripts.length > 0
+        const existingTools: string[] = Array.isArray(existingEv.contributing_tools) && existingEv.contributing_tools.length > 0
+          ? [...existingEv.contributing_tools]
+          : Array.isArray(existingEv.contributing_scripts) && existingEv.contributing_scripts.length > 0
           ? [...existingEv.contributing_scripts]
-          : existingEv.script_name ? [existingEv.script_name] : [];
+          : existingEv.primary_tool ? [existingEv.primary_tool] : [];
 
-        const incomingScripts: string[] = Array.isArray(newEv.contributing_scripts) && newEv.contributing_scripts.length > 0
+        const incomingTools: string[] = Array.isArray(newEv.contributing_tools) && newEv.contributing_tools.length > 0
+          ? [...newEv.contributing_tools]
+          : Array.isArray(newEv.contributing_scripts) && newEv.contributing_scripts.length > 0
           ? [...newEv.contributing_scripts]
-          : newEv.script_name ? [newEv.script_name] : [];
+          : newEv.primary_tool ? [newEv.primary_tool] : [];
 
-        const r = String(f.rule_id || (f as any).detection_rule_id || '');
-        if (incomingScripts.length === 0 && r.startsWith('KALI:PRACTICE:')) {
-          let clean = r.replace('KALI:PRACTICE:', '').toLowerCase().replace(/_mime$/, '');
-          if (clean.endsWith('_py')) clean = clean.slice(0, -3) + '.py';
-          incomingScripts.push(clean.replace(/_/g, '-'));
-        }
+        const mergedTools = Array.from(new Set([...existingTools, ...incomingTools].filter(Boolean)));
 
-        const mergedScripts = Array.from(new Set([...existingScripts, ...incomingScripts].filter(Boolean)));
-
-        const existingExecs: any[] = Array.isArray(existingEv.all_executions) ? existingEv.all_executions : [];
-        const incomingExecs: any[] = Array.isArray(newEv.all_executions) ? newEv.all_executions : [];
-        const execMap = new Map<string, any>();
-        for (const e of [...existingExecs, ...incomingExecs]) {
-          if (e && e.script && !execMap.has(e.script)) {
-            execMap.set(e.script, e);
+        const existingRecords: any[] = Array.isArray(existingEv.tool_evidence_records) ? existingEv.tool_evidence_records : [];
+        const incomingRecords: any[] = Array.isArray(newEv.tool_evidence_records) ? newEv.tool_evidence_records : [];
+        const recMap = new Map<string, any>();
+        for (const r of [...existingRecords, ...incomingRecords]) {
+          const rk = String(r?.execution_id || r?.tool_name || '');
+          if (rk && !recMap.has(rk)) {
+            recMap.set(rk, r);
           }
         }
+
+        const mergedUrls = Array.from(
+          new Set([
+            ...(Array.isArray(existingEv.affected_urls) ? existingEv.affected_urls : []),
+            ...(Array.isArray(newEv.affected_urls) ? newEv.affected_urls : []),
+          ].filter(Boolean))
+        );
+        const mergedCves = Array.from(
+          new Set([...(existingEv.cves || []), ...(newEv.cves || [])].filter(Boolean))
+        );
+        const mergedCwes = Array.from(
+          new Set([...(existingEv.cwes || []), ...(newEv.cwes || [])].filter(Boolean))
+        );
 
         const existingMappings = existing.category_mappings || [];
         const newMappings = f.category_mappings || [];
@@ -295,9 +304,13 @@ export function App() {
           category_mappings: mergedMappings,
           evidence: {
             ...existingEv,
-            contributing_scripts: mergedScripts,
-            scripts_count: mergedScripts.length,
-            all_executions: Array.from(execMap.values()),
+            contributing_tools: mergedTools,
+            contributing_scripts: mergedTools,
+            scripts_count: mergedTools.length,
+            tool_evidence_records: Array.from(recMap.values()),
+            affected_urls: mergedUrls,
+            cves: mergedCves,
+            cwes: mergedCwes,
           },
         });
       }
@@ -342,6 +355,13 @@ export function App() {
       console.error('Error fetching live data:', err);
     }
   }, []);
+
+  // Automatically sync findings & assets when navigating to Findings or Overview
+  useEffect(() => {
+    if (activeTab === 'findings' || activeTab === 'overview') {
+      loadAllData();
+    }
+  }, [activeTab, loadAllData]);
 
   // Global Live Scanning Process State (Persists seamlessly across all tabs)
   const [activeScanningTargetId, setActiveScanningTargetId] = useState<string | null>(null);
@@ -520,19 +540,8 @@ export function App() {
             </div>
           )}
 
-          {/* Persistent Global Scan Banner (Active across ALL tabs) */}
-          {activeScanningTargetId && (
-            <div className="mb-5 px-4 py-3 rounded-2xl bg-cyan-950/70 border border-cyan-500/40 shadow-xl backdrop-blur-md flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-cyan-200 font-mono animate-pulse">
-              <div className="flex items-center space-x-3">
-                <span className="w-2.5 h-2.5 rounded-full bg-cyan-400 animate-ping shrink-0" />
-                <span className="font-bold text-white tracking-wide shrink-0">ACTIVE LIVE SCAN:</span>
-                <span className="text-cyan-100 truncate">{scanStatusMessage}</span>
-              </div>
-              <span className="shrink-0 text-[11px] text-cyan-300/90 bg-cyan-900/60 px-2.5 py-1 rounded-lg border border-cyan-500/30">
-                ⚡ Running in background • Continues across tabs
-              </span>
-            </div>
-          )}
+          {/* Persistent Global Scan Banner — DISABLED: scanning exclusively via Kali Pentester tab */}
+          {/* activeScanningTargetId banner removed; Kali pipeline has its own inline banner */}
 
           {/* Persistent Keep-Alive Tab Hierarchy (Preserves All Running Scans, Terminal Commands, Form State & Async Tasks Across Tab Navigation) */}
           <div className="w-full">
@@ -568,28 +577,8 @@ export function App() {
               />
             </div>
 
-            <div
-              className={`w-full ${activeTab === 'subdomains' ? 'spatial-tab-pane block' : 'hidden'}`}
-              aria-hidden={activeTab !== 'subdomains'}
-            >
-              <SubdomainFinderTab
-                assets={displayAssets}
-                scopes={liveScopes}
-                onRefreshData={loadAllData}
-                onNavigateToTab={(tab) => setActiveTab(tab)}
-              />
-            </div>
-
-            <div
-              className={`w-full ${activeTab === 'pathfinder' ? 'spatial-tab-pane block' : 'hidden'}`}
-              aria-hidden={activeTab !== 'pathfinder'}
-            >
-              <PathFinderTab
-                assets={displayAssets}
-                onRefreshData={loadAllData}
-                onNavigateToTab={(tab) => setActiveTab(tab)}
-              />
-            </div>
+            {/* SubdomainFinderTab — DISABLED (use Kali Pentester for recon) */}
+            {/* PathFinderTab — DISABLED (use Kali Pentester for path discovery) */}
 
             <div
               className={`w-full ${activeTab === 'kali_pentester' ? 'spatial-tab-pane block' : 'hidden'}`}
@@ -597,6 +586,7 @@ export function App() {
             >
               <KaliPentesterTab
                 assets={displayAssets}
+                onSelectTarget={(tId) => setSelectedTargetId(tId)}
                 onNavigateToTab={(tab) => setActiveTab(tab)}
                 onRefreshData={loadAllData}
               />
@@ -612,10 +602,19 @@ export function App() {
                 selectedTargetId={selectedTargetId}
                 onSelectTarget={(tId) => setSelectedTargetId(tId)}
                 onRefreshData={loadAllData}
-                activeScanningTargetId={activeScanningTargetId}
-                scanStatusMessage={scanStatusMessage}
-                latestScanRunInfo={latestScanRunInfo}
-                onTriggerScan={executeGlobalScan}
+                onNavigateToTab={(tab) => setActiveTab(tab)}
+              />
+            </div>
+
+            <div
+              className={`w-full ${activeTab === 'history' ? 'spatial-tab-pane block' : 'hidden'}`}
+              aria-hidden={activeTab !== 'history'}
+            >
+              <ScanHistoryTab
+                assets={displayAssets}
+                onSelectTarget={(tId) => setSelectedTargetId(tId)}
+                onNavigateToTab={(tab) => setActiveTab(tab)}
+                onRefreshData={loadAllData}
               />
             </div>
 

@@ -32,6 +32,7 @@ export const CoverageMatrixTab: React.FC = () => {
   } | null>(null);
 
   const [rules, setRules] = useState<DetectionRule[]>([]);
+  const [v2Coverage, setV2Coverage] = useState<Awaited<ReturnType<typeof api.getOwaspV2Coverage>> | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -49,12 +50,14 @@ export const CoverageMatrixTab: React.FC = () => {
     setIsLoading(true);
     setErrorMsg(null);
     try {
-      const [cov, ruleList] = await Promise.all([
+      const [cov, ruleList, v2Cov] = await Promise.all([
         api.getCoverageMatrix(selectedEdition),
         api.getRules(),
+        api.getOwaspV2Coverage(selectedEdition).catch(() => null),
       ]);
       setMatrixData(cov);
       setRules(ruleList);
+      setV2Coverage(v2Cov);
     } catch (err: any) {
       console.error('Failed to load coverage matrix:', err);
       setErrorMsg(err.message || 'Failed to load coverage matrix data.');
@@ -226,11 +229,138 @@ export const CoverageMatrixTab: React.FC = () => {
           non-destructive automated detection rules and empirical wire probes for comprehensive vulnerability assessment.
         </p>
 
-        {/* Coverage Counters */}
+        {/* Separated V2 Tool Execution Coverage vs OWASP Assessment Coverage */}
+        {v2Coverage && (
+          <div className="space-y-4 mt-5 pt-4 border-t border-white/10">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {/* 1. Tool Execution Coverage */}
+              <div className="liquid-glass p-4 rounded-xl border border-cyan-500/25 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-cyan-400">
+                    Tool Execution Coverage (OWASP Pipeline)
+                  </span>
+                  <span className="text-[10px] font-mono text-slate-400">
+                    {v2Coverage.scan_id ? `Scan ${v2Coverage.scan_id.slice(0, 8)} (${v2Coverage.scan_status})` : 'No pipeline scans yet'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-4 gap-2 text-xs font-mono">
+                  <div>
+                    <span className="text-[10px] text-slate-400 block">Executed</span>
+                    <span className="text-base font-bold text-emerald-400">
+                      {v2Coverage.tool_execution_coverage.executed_tools_count}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] text-slate-400 block">Skipped</span>
+                    <span className="text-base font-bold text-slate-300">
+                      {v2Coverage.tool_execution_coverage.skipped_tools_count}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] text-slate-400 block">Failed</span>
+                    <span className="text-base font-bold text-rose-400">
+                      {v2Coverage.tool_execution_coverage.failed_tools_count}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] text-slate-400 block">Timed Out</span>
+                    <span className="text-base font-bold text-amber-400">
+                      {v2Coverage.tool_execution_coverage.timeout_tools_count}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* 2. OWASP Assessment Coverage */}
+              <div className="liquid-glass p-4 rounded-xl border border-indigo-500/25 space-y-2">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-indigo-400 block">
+                  OWASP Assessment Coverage ({selectedEdition})
+                </span>
+                <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 text-xs font-mono">
+                  <div>
+                    <span className="text-[9px] text-slate-400 block">Findings</span>
+                    <span className="text-sm font-bold text-rose-400">
+                      {v2Coverage.owasp_assessment_coverage.status_counts.FINDINGS_DETECTED || 0}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[9px] text-slate-400 block">Clean</span>
+                    <span className="text-sm font-bold text-emerald-400">
+                      {v2Coverage.owasp_assessment_coverage.status_counts.TESTED_NO_FINDINGS || 0}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[9px] text-slate-400 block">Partial</span>
+                    <span className="text-sm font-bold text-blue-400">
+                      {v2Coverage.owasp_assessment_coverage.status_counts.PARTIALLY_TESTED || 0}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[9px] text-slate-400 block">Manual</span>
+                    <span className="text-sm font-bold text-amber-400">
+                      {v2Coverage.owasp_assessment_coverage.status_counts.MANUAL_REVIEW_REQUIRED || 0}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[9px] text-slate-400 block">Failed</span>
+                    <span className="text-sm font-bold text-rose-300">
+                      {v2Coverage.owasp_assessment_coverage.status_counts.TOOL_FAILED || 0}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[9px] text-slate-400 block">Untested</span>
+                    <span className="text-sm font-bold text-slate-400">
+                      {v2Coverage.owasp_assessment_coverage.status_counts.NOT_TESTED || 0}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Live Evidence-Based V2 Category Status Badges */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+              {v2Coverage.owasp_assessment_coverage.categories.map((cat) => (
+                <div
+                  key={cat.category_code}
+                  className="p-2.5 rounded-xl bg-black/20 border border-white/10 text-[11px] space-y-1"
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="font-mono font-bold text-indigo-300">{cat.category_code}</span>
+                    <span
+                      className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded ${
+                        cat.coverage_status === 'FINDINGS_DETECTED'
+                          ? 'bg-rose-500/20 text-rose-300'
+                          : cat.coverage_status === 'TESTED_NO_FINDINGS'
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : cat.coverage_status === 'PARTIALLY_TESTED'
+                          ? 'bg-blue-500/20 text-blue-300'
+                          : cat.coverage_status === 'MANUAL_REVIEW_REQUIRED'
+                          ? 'bg-amber-500/20 text-amber-300'
+                          : cat.coverage_status === 'TOOL_FAILED'
+                          ? 'bg-rose-900/40 text-rose-200'
+                          : 'bg-slate-700/50 text-slate-400'
+                      }`}
+                    >
+                      {cat.coverage_status}
+                    </span>
+                  </div>
+                  <p className="text-slate-300 font-medium truncate" title={cat.category_title}>
+                    {cat.category_title}
+                  </p>
+                  <p className="text-[10px] font-mono text-slate-400">
+                    {cat.findings_count} findings &bull; {cat.tools_completed.length} ok / {cat.tools_failed.length + cat.tools_timed_out.length} err
+                  </p>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Rule Engine Reference Counters */}
         {matrixData && (
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5 mt-5 pt-4 border-t border-white/10">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5 mt-4 pt-4 border-t border-white/10">
             <div className="liquid-glass p-3.5 rounded-xl border border-white/10">
-              <span className="text-[11px] text-slate-400 block font-medium">Automated Top 10 Coverage</span>
+              <span className="text-[11px] text-slate-400 block font-medium">Static Rule Engine Coverage</span>
               <span className="text-xl font-bold text-emerald-400">
                 {matrixData.automated_count} / {matrixData.total_categories} (
                 {Math.round((matrixData.automated_count / (matrixData.total_categories || 1)) * 100)}%)
@@ -241,8 +371,8 @@ export const CoverageMatrixTab: React.FC = () => {
               <span className="text-xl font-bold text-cyan-300">{rules.length || 19} Rules</span>
             </div>
             <div className="liquid-glass p-3.5 rounded-xl border border-white/10">
-              <span className="text-[11px] text-slate-400 block font-medium">Kali Practice Suite</span>
-              <span className="text-xl font-bold text-indigo-300">407 Audited</span>
+              <span className="text-[11px] text-slate-400 block font-medium">Kali Arsenal Registry</span>
+              <span className="text-xl font-bold text-indigo-300">77 Tools</span>
             </div>
             <div className="liquid-glass p-3.5 rounded-xl border border-white/10">
               <span className="text-[11px] text-slate-400 block font-medium">Manual Review Needed</span>

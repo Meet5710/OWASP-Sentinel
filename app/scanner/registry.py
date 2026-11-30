@@ -75,17 +75,8 @@ class RuleRegistry:
 
     def __init__(self) -> None:
         self._rules: dict[str, BaseDetectionRule] = {}
-        self._pipeline_coverage: dict[str, list[str]] = {}
         for rule in ALL_RULES:
             self.register(rule)
-
-    def mark_pipeline_coverage(self, owasp_code: str, finding_title: str) -> bool:
-        """Mark an OWASP category as covered by the Automated (76-Tool Pipeline)."""
-        entries = self._pipeline_coverage.setdefault(owasp_code, [])
-        label = f"Automated (76-Tool Pipeline): {finding_title}"
-        if label not in entries:
-            entries.append(label)
-        return True
 
     def register(self, rule: BaseDetectionRule) -> None:
         """Register a detection rule instance."""
@@ -130,22 +121,10 @@ class RuleRegistry:
                 and _matches_category(code, r.owasp_category_mappings[edition])
             ]
 
-            pipeline_items = []
-            for p_code, p_labels in self._pipeline_coverage.items():
-                if _matches_category(code, p_code):
-                    pipeline_items.extend(p_labels)
-
             if matching_rules:
                 status = "AUTOMATED_CHECKS"
                 rule_ids = [r.rule_id for r in matching_rules]
                 rule_names = [r.name for r in matching_rules]
-                if pipeline_items and "Automated (76-Tool Pipeline)" not in rule_names:
-                    rule_ids.append(f"PIPELINE-76-{code.split(':')[0]}")
-                    rule_names.append("Automated (76-Tool Pipeline)")
-            elif pipeline_items:
-                status = "AUTOMATED_CHECKS"
-                rule_ids = [f"PIPELINE-76-{code.split(':')[0]}"]
-                rule_names = ["Automated (76-Tool Pipeline)"]
             else:
                 status = "NO_IMPLEMENTED_DETECTION"
                 rule_ids = []
@@ -158,7 +137,7 @@ class RuleRegistry:
                 elif r.known_limitations:
                     all_limitations.append(str(r.known_limitations))
 
-            capabilities = [f"{r.rule_id} ({r.name}): {r.description}" for r in matching_rules] + pipeline_items
+            capabilities = [f"{r.rule_id} ({r.name}): {r.description}" for r in matching_rules]
 
             matrix.append(
                 {

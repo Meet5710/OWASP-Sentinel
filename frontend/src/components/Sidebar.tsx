@@ -17,16 +17,18 @@ import {
   Share2,
   Route,
   Terminal,
+  History,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 
 export type ActiveTab =
   | 'overview'
   | 'targets'
-  | 'subdomains'
-  | 'pathfinder'
+  // | 'subdomains'  // DISABLED: removed from nav — scanning via Kali Pentester only
+  // | 'pathfinder'  // DISABLED: removed from nav — scanning via Kali Pentester only
   | 'kali_pentester'
   | 'findings'
+  | 'history'
   | 'taxonomy'
   | 'coverage'
   | 'schedules'
@@ -68,10 +70,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
       items: [
         { id: 'overview', label: 'Overview', icon: <Activity className="w-4 h-4 shrink-0" /> },
         { id: 'targets', label: 'Target Assessment', icon: <Globe className="w-4 h-4 shrink-0" /> },
-        { id: 'subdomains', label: 'Subdomain Finder', icon: <Radar className="w-4 h-4 shrink-0 text-cyan-400" />, badge: 'Recon' },
-        { id: 'pathfinder', label: 'Path Finder', icon: <Route className="w-4 h-4 shrink-0 text-emerald-400" />, badge: 'Endpoints' },
+        // { id: 'subdomains', ... }  DISABLED — use Kali Pentester for recon
+        // { id: 'pathfinder', ... }  DISABLED — use Kali Pentester for path discovery
         { id: 'kali_pentester', label: 'Kali Pentester', icon: <Terminal className="w-4 h-4 shrink-0 text-green-400" />, badge: 'Kali' },
         { id: 'findings', label: 'OWASP Findings', icon: <Shield className="w-4 h-4 shrink-0" /> },
+        { id: 'history', label: 'History', icon: <History className="w-4 h-4 shrink-0 text-indigo-400" />, badge: 'Scans' },
       ],
     },
     {

@@ -3,14 +3,25 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.exceptions import SentinelException
 from app.db.session import get_db
+from app.core.exceptions import SentinelException
+from app.models.db.asset import AuthorizedAsset
+from app.models.db.scan import ScanJob
+from app.services.asset_service import check_target_authorization
+from app.services.owasp_v2.applicability import parse_target
+from app.services.owasp_v2.finding_persistence import persist_verified_findings_for_scan
+from app.services.owasp_v2.finding_verifier import verify_and_deduplicate
+from app.services.owasp_v2.result_parser import parse_tool_output
+from app.services.path_finder_service import validate_target_ssrf_safety
+
 from app.kali_bridge import (
     build_kali_command,
     check_catalog_tools_on_kali,
@@ -20,12 +31,6 @@ from app.kali_bridge import (
     run_tool_on_kali,
     verify_all_kali_tools,
 )
-from app.models.db.asset import AuthorizedAsset
-from app.models.db.scan import ScanJob
-from app.services.asset_service import check_target_authorization
-from app.services.audit_service import record_audit_event
-from app.services.path_finder_service import validate_target_ssrf_safety
-from app.services.path_finder_state import state_store
 
 logger = logging.getLogger("sentinel.kali")
 router = APIRouter()
@@ -41,10 +46,6 @@ class KaliVerifyAllRequest(BaseModel):
     flag: str = Field("-h", description="CLI flag (e.g. -h) to verify all cataloged tools")
 
 
-class FullPipelineScanRequest(BaseModel):
-    target: str = Field(..., description="Authorized target URL, hostname, or IP")
-
-
 class KaliScanResult(BaseModel):
     target: str
     tool_executed: str
@@ -55,6 +56,7 @@ class KaliScanResult(BaseModel):
     elapsed_seconds: float
     timestamp: str
     tool_available: bool
+    findings_saved: int = 0
 
 
 TOOL_CATALOG: dict[str, list[dict[str, str]]] = {
@@ -96,6 +98,7 @@ TOOL_CATALOG: dict[str, list[dict[str, str]]] = {
         {"name": "testssl.sh", "description": "SSL/TLS cipher, protocol & vulnerability auditor", "example_args": "--full --vulnerable --headers"},
         {"name": "jwt-tool", "description": "JSON Web Token testing", "example_args": "-M at"},
         {"name": "zap-cli", "description": "OWASP ZAP automated quick scan", "example_args": ""},
+        {"name": "xsrfprobe", "display_name": "XSRFProbe", "description": "CSRF/XSRF Security Assessment", "example_args": "--crawl --max-urls 200 --max-depth 5 --crawl-timeout 600 --delay 1 --json -vv -o /tmp/xsrfprobe_out"},
     ],
     "Authentication & Password Security": [
         {"name": "hydra", "description": "Network login cracker", "example_args": "-L /usr/share/wordlists/metasploit/unix_users.txt -P /usr/share/wordlists/rockyou.txt -t 4 -f ssh"},
@@ -180,8 +183,107 @@ def get_kali_logs(lines: int = 40):
     return get_kali_mcp_logs_and_processes(lines=lines, known_tools=all_names)
 
 
+def _persist_single_kali_tool_findings(
+    db: Session,
+    tool: str,
+    target: str,
+    extra: str,
+    command_ran: str,
+    output_text: str,
+    stderr_text: str,
+    returncode: int,
+    elapsed_seconds: float,
+) -> int:
+    """Parse, verify, classify, and persist real findings from an individual Kali tool execution."""
+    if not output_text or any(tok in extra.split() for tok in ("-h", "--help", "--version", "-V")):
+        return 0
+
+    parsed_info = parse_target(target, allow_intrusive=True)
+    host = (parsed_info.hostname or "").strip().lower()
+    base_url = (parsed_info.base_url or target).strip()
+    exec_id = f"kali-single-{uuid.uuid4()}"
+
+    parsed = parse_tool_output(
+        tool_name=tool,
+        stdout=output_text,
+        target=base_url,
+        tool_execution_id=exec_id,
+    )
+    if not parsed:
+        return 0
+
+    verified = verify_and_deduplicate(parsed)
+    if not verified:
+        return 0
+
+    # Resolve matching AuthorizedAsset by canonical_url or hostname (including www. variant)
+    asset = db.scalars(
+        select(AuthorizedAsset).where(AuthorizedAsset.canonical_url == base_url)
+    ).first()
+    if not asset and not base_url.endswith("/"):
+        asset = db.scalars(
+            select(AuthorizedAsset).where(AuthorizedAsset.canonical_url == f"{base_url}/")
+        ).first()
+    if not asset and host:
+        alt_host = host.removeprefix("www.") if host.startswith("www.") else f"www.{host}"
+        asset = db.scalars(
+            select(AuthorizedAsset).where(AuthorizedAsset.host.in_([host, alt_host]))
+        ).first()
+    if not asset:
+        return 0
+
+    now = datetime.now(timezone.utc)
+    scan_job = ScanJob(
+        target_id=asset.id,
+        scope_grant_id=asset.scope_grant_id,
+        status="COMPLETED",
+        started_at=now,
+        completed_at=now,
+        total_checks=1,
+        passed_checks=1,
+        failed_checks=len(verified),
+        scan_metadata={
+            "pipeline": "kali-pentester-tool",
+            "tool": tool,
+            "target_input": target,
+        },
+    )
+    db.add(scan_job)
+    db.flush()
+
+    tool_record = {
+        "execution_id": exec_id,
+        "tool_name": tool,
+        "category": "Kali Pentester Single Tool",
+        "phase_number": 0,
+        "phase_name": "KALI_SINGLE_TOOL",
+        "command": command_ran,
+        "tool_version": "",
+        "target_used": target,
+        "status": "COMPLETED" if returncode == 0 else "NON_ZERO_EXIT",
+        "exit_code": returncode,
+        "started_at": now.isoformat(),
+        "completed_at": now.isoformat(),
+        "duration_seconds": float(elapsed_seconds or 0.0),
+        "stdout_length": len(output_text),
+        "stdout": output_text[:120_000],
+        "stderr": (stderr_text or "")[:30_000],
+    }
+
+    persisted, _ = persist_verified_findings_for_scan(
+        db=db,
+        verified_findings=verified,
+        target_id=asset.id,
+        scan_job_id=scan_job.id,
+        v2_scan_id=None,
+        source_label=f"Kali Pentester ({tool})",
+        tool_records_override=[tool_record],
+    )
+    return len(persisted)
+
+
 @router.post("/execute", response_model=KaliScanResult)
-def execute_kali_tool(request: KaliScanRequest):
+def execute_kali_tool(request: KaliScanRequest, db: Session = Depends(get_db)):
     target = request.target.strip()
     tool = request.tool.strip()
     extra = request.extra_args.strip()
@@ -191,6 +293,36 @@ def execute_kali_tool(request: KaliScanRequest):
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Target URL or IP is required.",
         )
+
+    # Explicit authorization & controlled testing scope enforcement for XSRFProbe
+    extra_tokens = extra.split()
+    is_cli_info_only = any(tok in ("-h", "--help", "--version") for tok in extra_tokens)
+    if tool.lower() == "xsrfprobe" and not is_cli_info_only:
+        clearance = check_target_authorization(db=db, target=target)
+        if not clearance.is_authorized or not clearance.asset_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error": "Unauthorized Target",
+                    "code": clearance.status,
+                    "message": (
+                        "XSRFProbe requires an explicitly authorized target and active scope before "
+                        f"testing endpoints. {clearance.reason}"
+                    ),
+                },
+            )
+        asset = db.get(AuthorizedAsset, clearance.asset_id)
+        scope = asset.scope_grant if asset else None
+        try:
+            validate_target_ssrf_safety(
+                target,
+                allow_private=bool((scope and scope.allow_private_ips) or (asset and asset.is_private_ip)),
+            )
+        except SentinelException as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"error": "SSRF Protection Blocked", "code": exc.code, "message": exc.message},
+            ) from exc
 
     cmd = build_kali_command(tool, target, extra)
     result = run_tool_on_kali(cmd)
@@ -237,6 +369,23 @@ def execute_kali_tool(request: KaliScanRequest):
             "[Hint] Censys CLI requires API credentials configured inside sentinel_kali ('censys config' or CENSYS_API_ID/CENSYS_API_SECRET)."
         ).lstrip()
 
+    findings_saved = 0
+    if not bridge_failed and not missing_binary and output_text:
+        try:
+            findings_saved = _persist_single_kali_tool_findings(
+                db=db,
+                tool=tool,
+                target=target,
+                extra=extra,
+                command_ran=cmd,
+                output_text=output_text,
+                stderr_text=stderr_text,
+                returncode=returncode,
+                elapsed_seconds=result.get("elapsed_seconds", 0.0),
+            )
+        except Exception as exc:
+            logger.warning("Failed persisting single-tool Kali findings for %s: %s", tool, exc)
+
     return KaliScanResult(
         target=target,
         tool_executed=tool,
@@ -247,6 +396,7 @@ def execute_kali_tool(request: KaliScanRequest):
         elapsed_seconds=result.get("elapsed_seconds", 0.0),
         timestamp=datetime.now(timezone.utc).isoformat(),
         tool_available=not bridge_failed and not missing_binary,
+        findings_saved=findings_saved,
     )
 
 
@@ -265,116 +415,3 @@ def verify_all_tools_endpoint(request: KaliVerifyAllRequest):
         timestamp=datetime.now(timezone.utc).isoformat(),
         tool_available=res["tool_available"],
     )
-
-
-@router.post("/full-pipeline-scan")
-async def start_full_owasp_pipeline_scan(
-    request: FullPipelineScanRequest,
-    background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db),
-):
-    """Validate SSRF & ScopeGrant clearance, create a ScanJob, and launch the 76-tool OWASP pipeline."""
-    target = request.target.strip()
-    if not target:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Target URL, hostname, or IP is required.",
-        )
-
-    # 1. SSRF Safety Guard
-    try:
-        validate_target_ssrf_safety(target)
-    except SentinelException as exc:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={"error": "SSRF Protection Blocked", "code": exc.code, "message": exc.message},
-        ) from exc
-
-    # 2. ScopeGrant & AuthorizedAsset Verification
-    clearance = check_target_authorization(db=db, target=target)
-    if not clearance.is_authorized or not clearance.asset_id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={
-                "error": "Unauthorized Target",
-                "code": clearance.status,
-                "message": clearance.reason,
-            },
-        )
-
-    asset = db.get(AuthorizedAsset, clearance.asset_id)
-    if not asset or not asset.scope_grant:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Authorized asset or linked scope grant not found.",
-        )
-    scope = asset.scope_grant
-
-    # 3. Create ScanJob record with PENDING status
-    from app.services.pipeline import TOOL_COMMANDS
-
-    scan = ScanJob(
-        target_id=asset.id,
-        scope_grant_id=scope.id,
-        status="PENDING",
-        total_checks=len(TOOL_COMMANDS),
-        scan_metadata={
-            "pipeline": "full-76-tool-owasp",
-            "target_input": target,
-            "scope_code": scope.scope_code,
-            "tools_completed": 0,
-            "total_tools": len(TOOL_COMMANDS),
-            "current_tool": "queued",
-        },
-    )
-    db.add(scan)
-    db.commit()
-    db.refresh(scan)
-
-    record_audit_event(
-        db=db,
-        event_type="FULL_PIPELINE_SCAN_STARTED",
-        actor=scope.authorized_by,
-        target_id=asset.id,
-        scope_id=scope.id,
-        description=f"Full 76-Tool OWASP Pipeline started for '{target}' (Scan ID: {scan.id}).",
-        metadata={"scan_id": scan.id, "target": target},
-    )
-
-    # 4. Dispatch to Celery worker (or graceful async BackgroundTasks fallback if Redis is offline)
-    from app.worker.tasks import execute_full_pipeline_and_persist, run_full_pipeline_task
-
-    if state_store.is_redis_available():
-        try:
-            run_full_pipeline_task.delay(target, scan.id)
-        except Exception as exc:
-            logger.warning("Celery dispatch failed (%s); falling back to FastAPI background task.", exc)
-            background_tasks.add_task(execute_full_pipeline_and_persist, target, scan.id)
-    else:
-        background_tasks.add_task(execute_full_pipeline_and_persist, target, scan.id)
-
-    return {"message": "Pipeline started", "scan_id": scan.id}
-
-
-@router.get("/full-pipeline-scan/{scan_id}")
-def get_full_owasp_pipeline_status(
-    scan_id: str,
-    db: Session = Depends(get_db),
-):
-    """Return live progress and completion status for a Full 76-Tool OWASP Pipeline scan."""
-    scan = db.get(ScanJob, scan_id)
-    if not scan:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Scan '{scan_id}' not found.",
-        )
-    meta = scan.scan_metadata or {}
-    return {
-        "scan_id": scan.id,
-        "status": scan.status,
-        "total_tools": int(meta.get("total_tools") or scan.total_checks or 76),
-        "completed_tools": int(meta.get("tools_completed") or 0),
-        "current_tool": str(meta.get("current_tool") or ""),
-        "findings_count": int(meta.get("findings_count") if meta.get("findings_count") is not None else scan.failed_checks),
-        "error_message": scan.error_message,
-    }
