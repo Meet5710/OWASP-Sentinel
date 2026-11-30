@@ -6,7 +6,8 @@ import logging
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -26,8 +27,11 @@ from app.kali_bridge import (
     build_kali_command,
     check_catalog_tools_on_kali,
     check_kali_health,
+    extract_output_roots_from_execution,
     get_kali_api_url,
     get_kali_mcp_logs_and_processes,
+    list_kali_output_files,
+    read_kali_output_file,
     run_tool_on_kali,
     verify_all_kali_tools,
 )
@@ -46,6 +50,14 @@ class KaliVerifyAllRequest(BaseModel):
     flag: str = Field("-h", description="CLI flag (e.g. -h) to verify all cataloged tools")
 
 
+class KaliOutputFileItem(BaseModel):
+    path: str
+    name: str
+    size: int
+    ext: str = ""
+    modified: float = 0.0
+
+
 class KaliScanResult(BaseModel):
     target: str
     tool_executed: str
@@ -57,6 +69,7 @@ class KaliScanResult(BaseModel):
     timestamp: str
     tool_available: bool
     findings_saved: int = 0
+    output_files: list[KaliOutputFileItem] = Field(default_factory=list)
 
 
 TOOL_CATALOG: dict[str, list[dict[str, str]]] = {
@@ -99,6 +112,21 @@ TOOL_CATALOG: dict[str, list[dict[str, str]]] = {
         {"name": "jwt-tool", "description": "JSON Web Token testing", "example_args": "-M at"},
         {"name": "zap-cli", "description": "OWASP ZAP automated quick scan", "example_args": ""},
         {"name": "xsrfprobe", "display_name": "XSRFProbe", "description": "CSRF/XSRF Security Assessment", "example_args": "--crawl --max-urls 200 --max-depth 5 --crawl-timeout 600 --delay 1 --json -vv -o /tmp/xsrfprobe_out"},
+        {"name": "wapiti", "display_name": "Wapiti", "description": "Black-box web application vulnerability scanner", "example_args": "--flush-session --no-bugreport -d 2 -f json -o /tmp/wapiti_out.json"},
+        {"name": "sslyze", "display_name": "SSLyze", "description": "TLS/SSL cipher, protocol, Heartbleed & certificate analyzer", "example_args": "--json_out=- --quiet"},
+        {"name": "ssrfmap", "display_name": "SSRFmap", "description": "Automatic SSRF assessment from HTTP request files", "example_args": "-m readfiles -p url"},
+    ],
+    "API & GraphQL Security": [
+        {"name": "kiterunner", "display_name": "Kiterunner", "description": "Contextual API endpoint and hidden route discovery (kr)", "example_args": "-w /usr/share/seclists/Discovery/Web-Content/api/api-endpoints.txt -d 0 -x 10 -o json -q"},
+        {"name": "inql", "display_name": "InQL", "description": "GraphQL schema introspection and query analysis", "example_args": "--no-generate-html --no-generate-queries -o /tmp/inql_out"},
+        {"name": "graphql-cop", "display_name": "GraphQL Cop", "description": "GraphQL security misconfiguration & DoS auditor", "example_args": "-o json"},
+        {"name": "schemathesis", "display_name": "Schemathesis", "description": "Property-based OpenAPI & GraphQL vulnerability tester", "example_args": "--checks all --rate-limit 60/m"},
+    ],
+    "Source Code & Dependency Security": [
+        {"name": "semgrep", "display_name": "Semgrep", "description": "Multi-language SAST static code analysis", "example_args": "--config auto --json --quiet"},
+        {"name": "gitleaks", "display_name": "Gitleaks", "description": "Redacted secret & credential detection in code/git", "example_args": "--no-git --redact=100 -f json -r -"},
+        {"name": "grype", "display_name": "Grype", "description": "Container image, SBOM & filesystem CVE scanner", "example_args": "-o json -q"},
+        {"name": "osv-scanner", "display_name": "OSV-Scanner", "description": "Lockfile & dependency SCA vulnerability scanner", "example_args": "-r -f json"},
     ],
     "Authentication & Password Security": [
         {"name": "hydra", "description": "Network login cracker", "example_args": "-L /usr/share/wordlists/metasploit/unix_users.txt -P /usr/share/wordlists/rockyou.txt -t 4 -f ssh"},
@@ -130,6 +158,8 @@ TOOL_CATALOG: dict[str, list[dict[str, str]]] = {
         {"name": "kube-bench", "description": "CIS Kubernetes benchmark checker", "example_args": "run --targets master,node --json"},
         {"name": "docker-bench-security", "description": "Docker security assessment", "example_args": "-l /tmp/docker_bench.log -c container_images"},
         {"name": "checkov", "description": "Infrastructure as code security", "example_args": "--output json --output-file-path /tmp/checkov_out"},
+        {"name": "cloudfox", "display_name": "CloudFox", "description": "Cloud situational awareness & attack path auditing", "example_args": "aws all-checks"},
+        {"name": "kubescape", "display_name": "Kubescape", "description": "Kubernetes cluster, manifest, Helm & image security scanner", "example_args": "-f json"},
     ],
     "CTF & Forensics": [
         {"name": "volatility", "description": "Memory forensics framework (Volatility 3)", "example_args": "windows.info"},
@@ -294,11 +324,14 @@ def execute_kali_tool(request: KaliScanRequest, db: Session = Depends(get_db)):
             detail="Target URL or IP is required.",
         )
 
-    # Explicit authorization & controlled testing scope enforcement for XSRFProbe
+    # Explicit authorization & controlled testing scope enforcement for active CSRF/SSRF tools
     extra_tokens = extra.split()
-    is_cli_info_only = any(tok in ("-h", "--help", "--version") for tok in extra_tokens)
-    if tool.lower() == "xsrfprobe" and not is_cli_info_only:
-        clearance = check_target_authorization(db=db, target=target)
+    is_cli_info_only = any(tok in ("-h", "--help", "--version", "-v", "version", "help") for tok in extra_tokens)
+    if tool.lower() in ("xsrfprobe", "ssrfmap") and not is_cli_info_only:
+        req_target = target
+        if tool.lower() == "ssrfmap" and "://" not in target and not target.startswith("/"):
+            req_target = target
+        clearance = check_target_authorization(db=db, target=req_target)
         if not clearance.is_authorized or not clearance.asset_id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -306,7 +339,7 @@ def execute_kali_tool(request: KaliScanRequest, db: Session = Depends(get_db)):
                     "error": "Unauthorized Target",
                     "code": clearance.status,
                     "message": (
-                        "XSRFProbe requires an explicitly authorized target and active scope before "
+                        f"{tool} requires an explicitly authorized target and active scope before "
                         f"testing endpoints. {clearance.reason}"
                     ),
                 },
@@ -315,7 +348,7 @@ def execute_kali_tool(request: KaliScanRequest, db: Session = Depends(get_db)):
         scope = asset.scope_grant if asset else None
         try:
             validate_target_ssrf_safety(
-                target,
+                req_target,
                 allow_private=bool((scope and scope.allow_private_ips) or (asset and asset.is_private_ip)),
             )
         except SentinelException as exc:
@@ -386,6 +419,16 @@ def execute_kali_tool(request: KaliScanRequest, db: Session = Depends(get_db)):
         except Exception as exc:
             logger.warning("Failed persisting single-tool Kali findings for %s: %s", tool, exc)
 
+    output_files: list[KaliOutputFileItem] = []
+    if not bridge_failed:
+        try:
+            roots = extract_output_roots_from_execution(cmd, output_text, stderr_text)
+            if roots:
+                raw_files = list_kali_output_files(roots)
+                output_files = [KaliOutputFileItem(**item) for item in raw_files]
+        except Exception as exc:
+            logger.debug("Output file discovery skipped for %s: %s", tool, exc)
+
     return KaliScanResult(
         target=target,
         tool_executed=tool,
@@ -397,7 +440,58 @@ def execute_kali_tool(request: KaliScanRequest, db: Session = Depends(get_db)):
         timestamp=datetime.now(timezone.utc).isoformat(),
         tool_available=not bridge_failed and not missing_binary,
         findings_saved=findings_saved,
+        output_files=output_files,
     )
+
+
+@router.get("/files")
+def list_generated_output_files(
+    paths: str | None = Query(
+        None,
+        description="Optional comma-separated /tmp/ paths to inspect; defaults to known generated report locations",
+    ),
+):
+    """List saved tool output files (.html, .json, .txt, .xml, etc.) inside sentinel_kali:/tmp/."""
+    roots = [p.strip() for p in paths.split(",") if p.strip()] if paths else None
+    files = list_kali_output_files(roots)
+    return {"files": files, "count": len(files)}
+
+
+@router.get("/files/content")
+def get_generated_output_file_content(
+    path: str = Query(..., description="Absolute container path under /tmp/"),
+    download: bool = Query(False, description="When true, return raw file as an attachment download"),
+):
+    """View or download one saved tool output file from sentinel_kali:/tmp/."""
+    try:
+        info = read_kali_output_file(path)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed reading container file: {exc}",
+        ) from exc
+
+    if download:
+        safe_name = str(info["name"]).replace('"', "_")
+        return Response(
+            content=info["raw_bytes"],
+            media_type=str(info["mime_type"]),
+            headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+        )
+
+    return {
+        "path": info["path"],
+        "name": info["name"],
+        "size": info["size"],
+        "mime_type": info["mime_type"],
+        "is_html": info["is_html"],
+        "is_json": info["is_json"],
+        "content": info["text"],
+    }
 
 
 @router.post("/verify-all", response_model=KaliScanResult)

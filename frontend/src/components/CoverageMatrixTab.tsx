@@ -33,6 +33,7 @@ export const CoverageMatrixTab: React.FC = () => {
 
   const [rules, setRules] = useState<DetectionRule[]>([]);
   const [v2Coverage, setV2Coverage] = useState<Awaited<ReturnType<typeof api.getOwaspV2Coverage>> | null>(null);
+  const [v2ToolCount, setV2ToolCount] = useState<number>(90);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -50,14 +51,20 @@ export const CoverageMatrixTab: React.FC = () => {
     setIsLoading(true);
     setErrorMsg(null);
     try {
-      const [cov, ruleList, v2Cov] = await Promise.all([
+      const [cov, ruleList, v2Cov, v2Tools] = await Promise.all([
         api.getCoverageMatrix(selectedEdition),
         api.getRules(),
         api.getOwaspV2Coverage(selectedEdition).catch(() => null),
+        api.getOwaspV2Tools().catch(() => null),
       ]);
       setMatrixData(cov);
       setRules(ruleList);
       setV2Coverage(v2Cov);
+      if (v2Tools?.total_tools) {
+        setV2ToolCount(v2Tools.total_tools);
+      } else if (v2Cov?.tool_execution_coverage?.total_tools) {
+        setV2ToolCount(v2Cov.tool_execution_coverage.total_tools);
+      }
     } catch (err: any) {
       console.error('Failed to load coverage matrix:', err);
       setErrorMsg(err.message || 'Failed to load coverage matrix data.');
@@ -372,7 +379,7 @@ export const CoverageMatrixTab: React.FC = () => {
             </div>
             <div className="liquid-glass p-3.5 rounded-xl border border-white/10">
               <span className="text-[11px] text-slate-400 block font-medium">Kali Arsenal Registry</span>
-              <span className="text-xl font-bold text-indigo-300">77 Tools</span>
+              <span className="text-xl font-bold text-indigo-300">{v2ToolCount} Tools</span>
             </div>
             <div className="liquid-glass p-3.5 rounded-xl border border-white/10">
               <span className="text-[11px] text-slate-400 block font-medium">Manual Review Needed</span>

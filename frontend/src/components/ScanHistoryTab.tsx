@@ -591,7 +591,7 @@ export const ScanHistoryTab: React.FC<ScanHistoryTabProps> = ({
                     </div>
                   </div>
 
-                  {/* Expanded 77-Tool Breakdown */}
+                  {/* Expanded Per-Tool Breakdown */}
                   {isExpanded && (
                     <div className="px-5 pb-5 pt-2 bg-slate-50/80 dark:bg-slate-950/40 border-t border-slate-200/70 dark:border-white/[0.06] space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">

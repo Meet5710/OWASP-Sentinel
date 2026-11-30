@@ -197,7 +197,7 @@ def get_owasp_v2_scan_status(
     except Exception:
         phase_title = phase_name
 
-    total_tools = int(v2_scan.total_tools or 77)
+    total_tools = int(v2_scan.total_tools or TOOL_REGISTRY.total_tools)
     completed_tools = int(v2_scan.completed_tools if is_terminal else live.get("completed_tools", v2_scan.completed_tools))
     failed_tools = int(v2_scan.failed_tools if is_terminal else live.get("failed_tools", v2_scan.failed_tools))
     timeout_tools = int(v2_scan.timeout_tools if is_terminal else live.get("timeout_tools", v2_scan.timeout_tools))
@@ -407,7 +407,7 @@ def get_owasp_v2_coverage(
 
 @router.get("/tools")
 def get_owasp_v2_tool_registry():
-    """Return all 77 V2 tool definitions and phase metadata."""
+    """Return all registered V2 tool definitions and phase metadata."""
     return TOOL_REGISTRY.get_summary()
 
 

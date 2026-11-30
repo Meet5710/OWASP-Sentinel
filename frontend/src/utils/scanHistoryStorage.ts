@@ -1,6 +1,14 @@
 export const KALI_HISTORY_STORAGE_KEY = 'sentinel_kali_tool_history_v1';
 export const MAX_KALI_HISTORY_ENTRIES = 50;
 
+export interface KaliOutputFile {
+  path: string;
+  name: string;
+  size: number;
+  ext: string;
+  modified: number;
+}
+
 export interface KaliToolHistoryEntry {
   id: string;
   tool: string;
@@ -12,6 +20,7 @@ export interface KaliToolHistoryEntry {
   output: string;
   stderr: string;
   tool_available: boolean;
+  output_files?: KaliOutputFile[];
 }
 
 export interface OwaspV2ScanSummary {

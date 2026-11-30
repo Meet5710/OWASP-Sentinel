@@ -1002,6 +1002,13 @@ export const api = {
     timestamp: string;
     tool_available: boolean;
     findings_saved?: number;
+    output_files?: Array<{
+      path: string;
+      name: string;
+      size: number;
+      ext: string;
+      modified: number;
+    }>;
   }> {
     return kaliRequest(
       '/kali/execute',
@@ -1027,6 +1034,13 @@ export const api = {
     timestamp: string;
     tool_available: boolean;
     findings_saved?: number;
+    output_files?: Array<{
+      path: string;
+      name: string;
+      size: number;
+      ext: string;
+      modified: number;
+    }>;
   }> {
     return kaliRequest(
       '/kali/verify-all',
@@ -1236,6 +1250,12 @@ export const api = {
     return kaliRequest(`/owasp-v2/scans?limit=${limit}`, {}, backendBaseUrl);
   },
 
+  async getOwaspV2Tools(
+    backendBaseUrl?: string,
+  ): Promise<{ total_tools: number; enabled_tools: number; registry_disabled_tools: number; tools: any[] }> {
+    return kaliRequest('/owasp-v2/tools', {}, backendBaseUrl);
+  },
+
   async deleteOwaspV2Scan(
     scanId: string,
     backendBaseUrl?: string,
@@ -1245,6 +1265,62 @@ export const api = {
       { method: 'DELETE' },
       backendBaseUrl,
     );
+  },
+
+  async listKaliOutputFiles(
+    paths?: string[],
+    backendBaseUrl?: string,
+  ): Promise<{
+    files: Array<{ path: string; name: string; size: number; ext: string; modified: number }>;
+    count: number;
+  }> {
+    const qs = paths && paths.length > 0 ? `?paths=${encodeURIComponent(paths.join(','))}` : '';
+    return kaliRequest(`/kali/files${qs}`, {}, backendBaseUrl);
+  },
+
+  async getKaliOutputFileContent(
+    filePath: string,
+    backendBaseUrl?: string,
+  ): Promise<{
+    path: string;
+    name: string;
+    size: number;
+    mime_type: string;
+    is_html: boolean;
+    is_json: boolean;
+    content: string;
+  }> {
+    return kaliRequest(
+      `/kali/files/content?path=${encodeURIComponent(filePath)}`,
+      {},
+      backendBaseUrl,
+    );
+  },
+
+  async downloadKaliOutputFile(
+    filePath: string,
+    fileName?: string,
+    backendBaseUrl?: string,
+  ): Promise<void> {
+    const url = resolveKaliUrl(
+      `/kali/files/content?path=${encodeURIComponent(filePath)}&download=true`,
+      backendBaseUrl,
+    );
+    const resp = await fetch(url, {
+      headers: { 'ngrok-skip-browser-warning': 'true' },
+    });
+    if (!resp.ok) {
+      throw new Error(`Download failed (${resp.status})`);
+    }
+    const blob = await resp.blob();
+    const blobUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = fileName || filePath.split('/').pop() || 'kali_output.txt';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(blobUrl);
   },
 };
 

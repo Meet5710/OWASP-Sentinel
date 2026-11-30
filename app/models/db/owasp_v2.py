@@ -59,7 +59,7 @@ class OWASPv2Scan(Base, TimestampMixin):
     current_phase: Mapped[str] = mapped_column(String(100), default="QUEUED", nullable=False)
     current_tool: Mapped[str | None] = mapped_column(String(100), nullable=True)
 
-    total_tools: Mapped[int] = mapped_column(Integer, default=77, nullable=False)
+    total_tools: Mapped[int] = mapped_column(Integer, default=90, nullable=False)
     applicable_tools: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     completed_tools: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     failed_tools: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

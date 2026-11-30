@@ -114,8 +114,48 @@ RUN ln -sf /usr/bin/testssl /usr/local/bin/testssl.sh && \
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
     xsrfprobe \
+    wapiti \
+    sslyze \
+    gitleaks \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
+
+# Tools #78-#90 Expansion (13 verified tools: GitHub official releases + isolated uv Python 3.12 envs)
+RUN set -eu; \
+    TMP=$(mktemp -d); trap "rm -rf $TMP" EXIT; \
+    curl -fsSL "https://github.com/anchore/grype/releases/download/v0.122.1/grype_0.122.1_linux_amd64.tar.gz" -o "$TMP/grype.tar.gz"; \
+    tar -xzf "$TMP/grype.tar.gz" -C "$TMP" grype; \
+    install -m 0755 "$TMP/grype" /usr/local/bin/grype; \
+    curl -fsSL "https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64" -o /usr/local/bin/osv-scanner; \
+    chmod 0755 /usr/local/bin/osv-scanner; \
+    curl -fsSL "https://github.com/BishopFox/cloudfox/releases/download/v2.0.5/cloudfox-linux-amd64.zip" -o "$TMP/cloudfox.zip"; \
+    python3 -c "import zipfile; zipfile.ZipFile('$TMP/cloudfox.zip').extractall('$TMP/cf')"; \
+    CF_BIN=$(find "$TMP/cf" -type f -name cloudfox | head -n 1); \
+    install -m 0755 "$CF_BIN" /usr/local/bin/cloudfox; \
+    curl -fsSL "https://github.com/kubescape/kubescape/releases/download/v4.0.21/kubescape_4.0.21_linux_amd64" -o /usr/local/bin/kubescape; \
+    chmod 0755 /usr/local/bin/kubescape; \
+    curl -fsSL "https://github.com/assetnote/kiterunner/releases/download/v1.0.2/kiterunner_1.0.2_linux_amd64.tar.gz" -o "$TMP/kr.tar.gz"; \
+    tar -xzf "$TMP/kr.tar.gz" -C "$TMP"; \
+    KR_BIN=$(find "$TMP" -maxdepth 2 -type f -name kr | head -n 1); \
+    install -m 0755 "$KR_BIN" /usr/local/bin/kr; \
+    ln -sf /usr/local/bin/kr /usr/local/bin/kiterunner
+
+RUN set -eu; \
+    uv tool install --python 3.12 semgrep==1.187.0; \
+    uv tool install --python 3.12 schemathesis==4.34.4; \
+    uv tool install --python 3.12 inql==4.0.5; \
+    for t in semgrep pysemgrep schemathesis st inql; do \
+      [ -e "/root/.local/bin/$t" ] && ln -sf "/root/.local/bin/$t" "/usr/local/bin/$t"; \
+    done; \
+    git clone --depth 1 https://github.com/swisskyrepo/SSRFmap.git /opt/ssrfmap; \
+    UV_PROJECT_ENVIRONMENT=/opt/ssrfmap/.venv uv sync --frozen --no-install-project --python 3.12 --directory /opt/ssrfmap; \
+    printf '#!/bin/sh\ncd /opt/ssrfmap && exec /opt/ssrfmap/.venv/bin/python /opt/ssrfmap/ssrfmap.py "$@"\n' > /usr/local/bin/ssrfmap; \
+    chmod +x /usr/local/bin/ssrfmap; \
+    git clone --depth 1 https://github.com/dolevf/graphql-cop.git /opt/graphql-cop; \
+    uv venv --python 3.12 /opt/graphql-cop/.venv; \
+    uv pip install --python /opt/graphql-cop/.venv/bin/python -r /opt/graphql-cop/requirements.txt; \
+    printf '#!/bin/sh\ncd /opt/graphql-cop && exec /opt/graphql-cop/.venv/bin/python /opt/graphql-cop/graphql-cop.py "$@"\n' > /usr/local/bin/graphql-cop; \
+    chmod +x /usr/local/bin/graphql-cop
 
 # Ensure standard Go & pipx tool directories are always on PATH
 ENV PATH="/usr/local/bin:/root/go/bin:/root/.local/bin:${PATH}"

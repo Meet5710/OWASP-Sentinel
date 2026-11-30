@@ -194,7 +194,11 @@ class OWASPv2Orchestrator:
                         # Record RUNNING tool execution immediately so UI shows active tool row + Skip button
                         self.state.mark_tool_running(tool.name, db)
                         argv = TOOL_REGISTRY.build_command_argv(tool, target_info)
-                        target_for_tool = target_info.base_url if tool.target_type.value == "url" else target_info.hostname
+                        target_for_tool = (
+                            target_info.base_url
+                            if tool.target_type.value == "url"
+                            else (target_info.source_path or target_info.image_ref or target_info.hostname)
+                        )
                         running_rec = ToolExecutionRecord(
                             tool_name=tool.name,
                             category=tool.category,

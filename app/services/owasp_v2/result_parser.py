@@ -836,6 +836,476 @@ def parse_xsrfprobe(output: str, target: str, exec_id: str) -> list[ParsedFindin
     return findings
 
 
+def _extract_json_payload(output: str) -> Any:
+    """Parse JSON even if preceded/followed by CLI progress lines."""
+    text = (output or "").strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    for idx, ch in enumerate(text):
+        if ch in ("{", "["):
+            try:
+                return json.loads(text[idx:])
+            except ValueError:
+                continue
+    return None
+
+
+def parse_wapiti(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
+    findings: list[ParsedFinding] = []
+    data = _extract_json_payload(output)
+    if not isinstance(data, dict):
+        return findings
+
+    cat_map = {
+        "sql injection": ("injection", "CWE-89", "HIGH"),
+        "blind sql injection": ("injection", "CWE-89", "HIGH"),
+        "cross site scripting": ("xss", "CWE-79", "HIGH"),
+        "command execution": ("injection", "CWE-78", "CRITICAL"),
+        "server side request forgery": ("ssrf", "CWE-918", "HIGH"),
+        "path traversal": ("access_control", "CWE-22", "HIGH"),
+        "file handling": ("access_control", "CWE-22", "HIGH"),
+        "csrf": ("csrf", "CWE-352", "MEDIUM"),
+        "cross site request forgery": ("csrf", "CWE-352", "MEDIUM"),
+        "crlf injection": ("injection", "CWE-93", "MEDIUM"),
+        "open redirect": ("access_control", "CWE-601", "MEDIUM"),
+    }
+
+    for section, confidence in (("vulnerabilities", "CONFIRMED"), ("anomalies", "POTENTIAL")):
+        group = data.get(section) or {}
+        if not isinstance(group, dict):
+            continue
+        for category, items in group.items():
+            if not isinstance(items, list) or not items:
+                continue
+            low_cat = str(category).lower()
+            issue_cat, cwe, default_sev = "misconfiguration", "CWE-16", "MEDIUM"
+            for key, mapped in cat_map.items():
+                if key in low_cat:
+                    issue_cat, cwe, default_sev = mapped
+                    break
+            urls = sorted({str(i.get("path") or i.get("url") or target) for i in items if isinstance(i, dict)})[:15]
+            sample = items[0] if isinstance(items[0], dict) else {}
+            has_proof = bool(sample.get("path") and (sample.get("parameter") or sample.get("info") or sample.get("http_request")))
+            findings.append(ParsedFinding(
+                tool_name="wapiti",
+                tool_execution_id=exec_id,
+                technical_issue_type=f"WAPITI_{re.sub(r'[^A-Z0-9]+', '_', low_cat.upper())}"[:96],
+                issue_category=issue_cat,
+                title=f"Wapiti: {category} ({len(items)} occurrence{'s' if len(items) != 1 else ''})"[:240],
+                description=str(sample.get("info") or f"Wapiti detected {category} on {len(urls)} endpoint(s)."),
+                severity=default_sev if confidence == "CONFIRMED" else "LOW",
+                initial_confidence=confidence if has_proof else "POTENTIAL",
+                evidence={
+                    "vulnerable_url": urls[0] if urls else target,
+                    "affected_urls": urls or [target],
+                    "parameter": sample.get("parameter", ""),
+                    "method": sample.get("method", ""),
+                    "occurrences": len(items),
+                    "curl_command": sample.get("curl_command", ""),
+                },
+                cwe_ids=[cwe],
+            ))
+    return findings
+
+
+def parse_sslyze(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
+    findings: list[ParsedFinding] = []
+    data = _extract_json_payload(output)
+    if not isinstance(data, dict):
+        return findings
+
+    for srv in (data.get("server_scan_results") or []):
+        sr = srv.get("scan_result") or {}
+        loc = srv.get("server_location") or {}
+        host = loc.get("hostname") or target
+
+        checks: list[tuple[str, str, str, bool]] = []
+        hb = ((sr.get("heartbleed") or {}).get("result") or {})
+        if hb.get("is_vulnerable_to_heartbleed"):
+            checks.append(("SSLYZE_HEARTBLEED", "CRITICAL", "Heartbleed (CVE-2014-0160) Vulnerable via SSLyze", True))
+        ccs = ((sr.get("openssl_ccs_injection") or {}).get("result") or {})
+        if ccs.get("is_vulnerable_to_ccs_injection"):
+            checks.append(("SSLYZE_OPENSSL_CCS", "HIGH", "OpenSSL CCS Injection (CVE-2014-0224) Vulnerable", True))
+        robot = ((sr.get("robot") or {}).get("result") or {})
+        robot_res = str(robot.get("robot_result") or "")
+        if "VULNERABLE" in robot_res and "NOT_VULNERABLE" not in robot_res:
+            checks.append(("SSLYZE_ROBOT", "HIGH", f"ROBOT Bleichenbacher Oracle ({robot_res})", True))
+
+        legacy_protos = []
+        for pkey, pname in (
+            ("ssl_2_0_cipher_suites", "SSLv2"),
+            ("ssl_3_0_cipher_suites", "SSLv3"),
+            ("tls_1_0_cipher_suites", "TLSv1.0"),
+            ("tls_1_1_cipher_suites", "TLSv1.1"),
+        ):
+            accepted = (((sr.get(pkey) or {}).get("result") or {}).get("accepted_cipher_suites") or [])
+            if accepted:
+                legacy_protos.append(f"{pname} ({len(accepted)} ciphers)")
+        if legacy_protos:
+            checks.append((
+                "SSLYZE_DEPRECATED_TLS_PROTOCOLS",
+                "HIGH" if any("SSL" in x for x in legacy_protos) else "MEDIUM",
+                f"Deprecated SSL/TLS Protocols Accepted: {', '.join(legacy_protos)}",
+                True,
+            ))
+
+        for code, sev, title, confirmed in checks:
+            findings.append(ParsedFinding(
+                tool_name="sslyze",
+                tool_execution_id=exec_id,
+                technical_issue_type=code,
+                issue_category="crypto",
+                title=title[:240],
+                description=f"SSLyze TLS analysis on {host} reported: {title}.",
+                severity=sev,
+                initial_confidence="CONFIRMED" if confirmed else "POTENTIAL",
+                evidence={"host": host, "check": code, "legacy_protocols": legacy_protos},
+                cwe_ids=["CWE-326", "CWE-327"],
+            ))
+    return findings
+
+
+def parse_ssrfmap(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
+    lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
+    hits = [
+        ln for ln in lines
+        if any(k in ln.lower() for k in ("[+] found", "vulnerable", "169.254.169.254", "root:x:0:0", "open port"))
+    ]
+    if not hits:
+        return []
+    return [ParsedFinding(
+        tool_name="ssrfmap",
+        tool_execution_id=exec_id,
+        technical_issue_type="SSRFMAP_CONFIRMED_SSRF",
+        issue_category="ssrf",
+        title="SSRFmap Confirmed Server-Side Request Forgery",
+        description="SSRFmap received verifiable internal/oob response indicators during SSRF testing.",
+        severity="HIGH",
+        initial_confidence="CONFIRMED" if any("root:x:0:0" in h or "169.254.169.254" in h or "[+] found" in h.lower() for h in hits) else "POTENTIAL",
+        evidence={"vulnerable_url": target, "affected_urls": [target], "matched_lines": hits[:15]},
+        cwe_ids=["CWE-918"],
+    )]
+
+
+def parse_kiterunner(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
+    routes: list[dict[str, Any]] = []
+    for item in _safe_json_lines(output):
+        status_code = item.get("status") or item.get("Status")
+        path = item.get("url") or item.get("target") or item.get("path") or ""
+        if path or status_code:
+            routes.append({"url": str(path), "status": status_code, "method": item.get("method", "GET")})
+
+    if not routes:
+        for ln in output.splitlines():
+            m = re.search(r"(GET|POST|PUT|DELETE|PATCH)\s+(\d{3})\s+.*?((?:https?://|/)[^\s]+)", ln)
+            if m:
+                routes.append({"method": m.group(1), "status": int(m.group(2)), "url": m.group(3)})
+
+    if not routes:
+        return []
+
+    sensitive_routes = [
+        r for r in routes
+        if any(k in r["url"].lower() for k in ("swagger", "openapi", "graphql", "actuator", "admin", "debug", "metrics", "env"))
+        and str(r.get("status", "")).startswith(("2", "5"))
+    ]
+    affected = [r["url"] for r in routes[:20] if r.get("url")]
+    return [ParsedFinding(
+        tool_name="kiterunner",
+        tool_execution_id=exec_id,
+        technical_issue_type="KITERUNNER_API_ENDPOINTS_DISCOVERED",
+        issue_category="misconfiguration" if sensitive_routes else "recon",
+        title=f"Kiterunner Discovered {len(routes)} API Endpoint(s)" + (f" ({len(sensitive_routes)} Sensitive)" if sensitive_routes else ""),
+        description="Kiterunner enumerated responsive API routes. Endpoint existence requires authorization and input-validation verification.",
+        severity="MEDIUM" if sensitive_routes else "INFO",
+        initial_confidence="POTENTIAL" if sensitive_routes else "INFORMATIONAL",
+        evidence={"affected_urls": affected or [target], "routes": routes[:25], "sensitive_routes": sensitive_routes[:10]},
+        cwe_ids=["CWE-200"] if sensitive_routes else [],
+    )]
+
+
+def parse_inql(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
+    low = output.lower()
+    if "__schema" not in low and "querytype" not in low and "schema.json" not in low:
+        return []
+    return [ParsedFinding(
+        tool_name="inql",
+        tool_execution_id=exec_id,
+        technical_issue_type="GRAPHQL_INTROSPECTION_EXPOSED",
+        issue_category="misconfiguration",
+        title="GraphQL Introspection Schema Accessible (InQL)",
+        description="InQL retrieved full GraphQL schema metadata via introspection, exposing API types, queries, and mutations.",
+        severity="MEDIUM",
+        initial_confidence="CONFIRMED" if '"__schema"' in output or '"queryType"' in output else "POTENTIAL",
+        evidence={"vulnerable_url": target, "affected_urls": [target], "snippet": output[:1200]},
+        cwe_ids=["CWE-200"],
+        remediation="Disable GraphQL introspection in production environments.",
+    )]
+
+
+def parse_graphql_cop(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
+    findings: list[ParsedFinding] = []
+    data = _extract_json_payload(output)
+    if not isinstance(data, list):
+        return findings
+
+    for item in data:
+        if not isinstance(item, dict) or not item.get("result"):
+            continue
+        title = str(item.get("title") or "GraphQL Security Misconfiguration")
+        sev = _norm_sev(str(item.get("severity") or "MEDIUM"))
+        low_title = title.lower()
+        confirmed_checks = ("introspection", "field suggestion", "graphiql", "get method", "alias")
+        conf = "CONFIRMED" if any(c in low_title for c in confirmed_checks) else "POTENTIAL"
+        findings.append(ParsedFinding(
+            tool_name="graphql-cop",
+            tool_execution_id=exec_id,
+            technical_issue_type=f"GRAPHQL_{re.sub(r'[^A-Z0-9]+', '_', title.upper())}"[:96],
+            issue_category="misconfiguration",
+            title=f"GraphQL Cop: {title}"[:240],
+            description=str(item.get("description") or title),
+            severity=sev,
+            initial_confidence=conf,
+            evidence={
+                "vulnerable_url": target,
+                "affected_urls": [target],
+                "impact": item.get("impact", ""),
+                "curl_verify": item.get("curl_verify", ""),
+            },
+            cwe_ids=["CWE-200" if "introspection" in low_title else "CWE-16"],
+        ))
+    return findings
+
+
+def parse_schemathesis(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
+    findings: list[ParsedFinding] = []
+    has_5xx = bool(re.search(r"500 Internal Server Error|Received a response with 5\d\d|Server error", output, re.IGNORECASE))
+    has_fail = "FAIL" in output or "FAILURE" in output or "FAILED" in output
+    if has_5xx:
+        findings.append(ParsedFinding(
+            tool_name="schemathesis",
+            tool_execution_id=exec_id,
+            technical_issue_type="SCHEMATHESIS_API_SERVER_ERROR_5XX",
+            issue_category="misconfiguration",
+            title="Schemathesis Triggered Unhandled 5xx API Error",
+            description="Property-based OpenAPI/GraphQL testing uncovered unhandled 5xx server responses indicating weak input validation.",
+            severity="HIGH",
+            initial_confidence="CONFIRMED",
+            evidence={"vulnerable_url": target, "affected_urls": [target], "excerpt": output[:1500]},
+            cwe_ids=["CWE-20", "CWE-209"],
+        ))
+    elif has_fail:
+        findings.append(ParsedFinding(
+            tool_name="schemathesis",
+            tool_execution_id=exec_id,
+            technical_issue_type="SCHEMATHESIS_SCHEMA_CONFORMANCE_FAILURE",
+            issue_category="misconfiguration",
+            title="Schemathesis API Schema Conformance Failures",
+            description="API responses deviated from the declared OpenAPI/GraphQL schema.",
+            severity="MEDIUM",
+            initial_confidence="POTENTIAL",
+            evidence={"vulnerable_url": target, "affected_urls": [target], "excerpt": output[:1500]},
+            cwe_ids=["CWE-20"],
+        ))
+    return findings
+
+
+def parse_semgrep(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
+    findings: list[ParsedFinding] = []
+    data = _extract_json_payload(output)
+    if not isinstance(data, dict):
+        return findings
+
+    for r in (data.get("results") or [])[:50]:
+        extra = r.get("extra") or {}
+        sev_raw = str(extra.get("severity") or "WARNING").upper()
+        sev = {"ERROR": "HIGH", "WARNING": "MEDIUM", "INFO": "LOW"}.get(sev_raw, "MEDIUM")
+        fpath = str(r.get("path") or target)
+        line = (r.get("start") or {}).get("line")
+        check_id = str(r.get("check_id") or "semgrep-rule")
+        meta_cwe = ((extra.get("metadata") or {}).get("cwe") or [])
+        if isinstance(meta_cwe, str):
+            meta_cwe = [meta_cwe]
+        cwes = [str(c).split(":")[0].strip() for c in meta_cwe if "CWE" in str(c)]
+        findings.append(ParsedFinding(
+            tool_name="semgrep",
+            tool_execution_id=exec_id,
+            technical_issue_type=f"SEMGREP_{re.sub(r'[^A-Z0-9]+', '_', check_id.upper())}"[:96],
+            issue_category="injection" if any(k in check_id.lower() for k in ("sqli", "xss", "exec", "command")) else "misconfiguration",
+            title=f"Semgrep SAST: {check_id} ({fpath}:{line})"[:240],
+            description=str(extra.get("message") or check_id),
+            severity=sev,
+            initial_confidence="CONFIRMED" if (sev_raw == "ERROR" and line) else "POTENTIAL",
+            evidence={"file": fpath, "line": line, "check_id": check_id, "lines": str(extra.get("lines") or "")[:300]},
+            cwe_ids=cwes,
+        ))
+    return findings
+
+
+def parse_gitleaks(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
+    findings: list[ParsedFinding] = []
+    data = _extract_json_payload(output)
+    if not isinstance(data, list):
+        return findings
+
+    for item in data[:50]:
+        if not isinstance(item, dict):
+            continue
+        rule = str(item.get("RuleID") or "secret-rule")
+        fpath = str(item.get("File") or target)
+        line = item.get("StartLine")
+        is_generic = "generic" in rule.lower()
+        findings.append(ParsedFinding(
+            tool_name="gitleaks",
+            tool_execution_id=exec_id,
+            technical_issue_type=f"GITLEAKS_{re.sub(r'[^A-Z0-9]+', '_', rule.upper())}"[:96],
+            issue_category="integrity",
+            title=f"Gitleaks: {rule} in {fpath}:{line}"[:240],
+            description=str(item.get("Description") or f"Potential hardcoded credential matching rule '{rule}' (redacted)."),
+            severity="MEDIUM" if is_generic else "HIGH",
+            initial_confidence="POTENTIAL" if is_generic else "CONFIRMED",
+            evidence={
+                "rule_id": rule,
+                "file": fpath,
+                "start_line": line,
+                "commit": item.get("Commit", ""),
+                "match_redacted": str(item.get("Match") or "[REDACTED]")[:80],
+            },
+            cwe_ids=["CWE-798"],
+        ))
+    return findings
+
+
+def _parse_sca_cves(tool_name: str, exec_id: str, target: str, cve_records: list[dict[str, str]]) -> list[ParsedFinding]:
+    if not cve_records:
+        return []
+    cves = sorted({r["id"] for r in cve_records if r.get("id")})
+    sevs = {r.get("severity", "MEDIUM") for r in cve_records}
+    top_sev = "CRITICAL" if "CRITICAL" in sevs else ("HIGH" if "HIGH" in sevs else ("MEDIUM" if "MEDIUM" in sevs else "LOW"))
+    return [ParsedFinding(
+        tool_name=tool_name,
+        tool_execution_id=exec_id,
+        technical_issue_type=f"{tool_name.upper().replace('-', '_')}_DEPENDENCY_CVES",
+        issue_category="supply_chain",
+        title=f"{tool_name} Reported {len(cves)} Dependency Vulnerability CVE(s)",
+        description=(
+            f"{tool_name} identified vulnerable third-party packages/dependencies. "
+            "Marked POTENTIAL until runtime exploitability/reachability is verified."
+        ),
+        severity=top_sev,
+        initial_confidence="INFORMATIONAL" if top_sev == "LOW" else "POTENTIAL",
+        evidence={"target": target, "cve_count": len(cves), "sample_findings": cve_records[:20]},
+        cve_ids=cves[:50],
+        cwe_ids=["CWE-1104"],
+    )]
+
+
+def parse_grype(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
+    data = _extract_json_payload(output)
+    if not isinstance(data, dict):
+        return []
+    recs: list[dict[str, str]] = []
+    for m in (data.get("matches") or []):
+        v = m.get("vulnerability") or {}
+        art = m.get("artifact") or {}
+        vid = str(v.get("id") or "")
+        if vid:
+            recs.append({
+                "id": vid,
+                "severity": _norm_sev(str(v.get("severity") or "MEDIUM")),
+                "package": f"{art.get('name', '?')}@{art.get('version', '?')}",
+            })
+    return _parse_sca_cves("grype", exec_id, target, recs)
+
+
+def parse_osv_scanner(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
+    data = _extract_json_payload(output)
+    if not isinstance(data, dict):
+        return []
+    recs: list[dict[str, str]] = []
+    for res in (data.get("results") or []):
+        for pkg in (res.get("packages") or []):
+            pinfo = pkg.get("package") or {}
+            for v in (pkg.get("vulnerabilities") or []):
+                vid = str(v.get("id") or "")
+                if vid:
+                    recs.append({
+                        "id": vid,
+                        "severity": "HIGH" if vid.startswith("CVE-") else "MEDIUM",
+                        "package": f"{pinfo.get('name', '?')}@{pinfo.get('version', '?')}",
+                    })
+    return _parse_sca_cves("osv-scanner", exec_id, target, recs)
+
+
+def parse_cloudfox(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
+    lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
+    hits = [ln for ln in lines if any(k in ln.lower() for k in ("privesc", "admin", "public", "exposed", "wildcard"))]
+    if not hits:
+        return []
+    return [ParsedFinding(
+        tool_name="cloudfox",
+        tool_execution_id=exec_id,
+        technical_issue_type="CLOUDFOX_CLOUD_EXPOSURE_INDICATORS",
+        issue_category="misconfiguration",
+        title=f"CloudFox Identified {len(hits)} Cloud Posture Indicator(s)",
+        description="CloudFox highlighted potential IAM privilege escalation or exposure paths requiring review.",
+        severity="MEDIUM",
+        initial_confidence="POTENTIAL",
+        evidence={"target": target, "matched_lines": hits[:20]},
+        cwe_ids=["CWE-732"],
+    )]
+
+
+def parse_kubescape(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
+    findings: list[ParsedFinding] = []
+    data = _extract_json_payload(output)
+    if not isinstance(data, dict):
+        return findings
+
+    controls = ((data.get("summaryDetails") or {}).get("controls") or {})
+    if isinstance(controls, dict):
+        for cid, cdata in list(controls.items())[:40]:
+            if not isinstance(cdata, dict) or str(cdata.get("status") or "").lower() != "failed":
+                continue
+            cname = str(cdata.get("name") or cid)
+            score = float(cdata.get("scoreFactor") or 5.0)
+            sev = "CRITICAL" if score >= 9 else ("HIGH" if score >= 7 else ("MEDIUM" if score >= 4 else "LOW"))
+            findings.append(ParsedFinding(
+                tool_name="kubescape",
+                tool_execution_id=exec_id,
+                technical_issue_type=f"KUBESCAPE_{re.sub(r'[^A-Z0-9]+', '_', cid.upper())}"[:96],
+                issue_category="misconfiguration",
+                title=f"Kubescape [{cid}]: {cname}"[:240],
+                description=f"Kubescape reported failed Kubernetes security control {cid} ({cname}).",
+                severity=sev,
+                initial_confidence="CONFIRMED",
+                evidence={"control_id": cid, "status": "failed", "score_factor": score, "status_counters": cdata.get("statusCounters")},
+                cwe_ids=["CWE-16"],
+            ))
+    return findings
+
+
+_EXTRA_PARSERS = {
+    "wapiti": parse_wapiti,
+    "sslyze": parse_sslyze,
+    "ssrfmap": parse_ssrfmap,
+    "kiterunner": parse_kiterunner,
+    "inql": parse_inql,
+    "graphql-cop": parse_graphql_cop,
+    "schemathesis": parse_schemathesis,
+    "semgrep": parse_semgrep,
+    "gitleaks": parse_gitleaks,
+    "grype": parse_grype,
+    "osv-scanner": parse_osv_scanner,
+    "cloudfox": parse_cloudfox,
+    "kubescape": parse_kubescape,
+}
+
+
 def parse_tool_output(
     tool_name: str,
     stdout: str,
@@ -848,6 +1318,8 @@ def parse_tool_output(
 
     t = tool_name.lower()
     try:
+        if t in _EXTRA_PARSERS:
+            return _EXTRA_PARSERS[t](stdout, target, tool_execution_id)
         if t == "nuclei":
             return parse_nuclei(stdout, target, tool_execution_id)
         if t == "nmap":

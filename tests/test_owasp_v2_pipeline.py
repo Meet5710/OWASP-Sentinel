@@ -548,3 +548,46 @@ def test_xsrfprobe_tool_77_integration(client, db_session):
         for v in verified
     }
     assert {"A01:2025", "A02:2025", "A07:2025"} == owasp_codes
+
+
+def test_kali_output_file_security_and_endpoints(client):
+    """Verify /tmp path restriction, extraction from stdout, and View/Download endpoints."""
+    from app.kali_bridge import extract_output_roots_from_execution, validate_kali_tmp_path
+
+    assert validate_kali_tmp_path("/tmp/xsrfprobe_out/a.html") == "/tmp/xsrfprobe_out/a.html"
+    with pytest.raises(ValueError):
+        validate_kali_tmp_path("/etc/passwd")
+    with pytest.raises(ValueError):
+        validate_kali_tmp_path("/tmp/../etc/passwd")
+
+    roots = extract_output_roots_from_execution(
+        "xsrfprobe -u https://ex.com -o /tmp/xsrfprobe_out",
+        "[*] Saved: /tmp/xsrfprobe_out/ex.com/ex.com-contact-get-img.html",
+    )
+    assert "/tmp/xsrfprobe_out" in roots
+    assert "/tmp/xsrfprobe_out/ex.com/ex.com-contact-get-img.html" in roots
+
+    # Endpoint rejects non-/tmp paths cleanly with HTTP 400
+    r_bad = client.get("/api/v1/kali/files/content?path=/etc/passwd")
+    assert r_bad.status_code == 400
+
+    mock_file = {
+        "path": "/tmp/xsrfprobe_out/ex.com/poc.html",
+        "name": "poc.html",
+        "size": 25,
+        "mime_type": "text/html; charset=utf-8",
+        "is_html": True,
+        "is_json": False,
+        "raw_bytes": b"<html><body>PoC</body></html>",
+        "text": "<html><body>PoC</body></html>",
+    }
+    with patch("app.api.v1.endpoints.kali.read_kali_output_file", return_value=mock_file):
+        r_view = client.get("/api/v1/kali/files/content?path=/tmp/xsrfprobe_out/ex.com/poc.html")
+        assert r_view.status_code == 200
+        assert r_view.json()["is_html"] is True
+        assert "PoC" in r_view.json()["content"]
+
+        r_dl = client.get("/api/v1/kali/files/content?path=/tmp/xsrfprobe_out/ex.com/poc.html&download=true")
+        assert r_dl.status_code == 200
+        assert "attachment; filename=\"poc.html\"" in r_dl.headers.get("content-disposition", "")
+        assert b"PoC" in r_dl.content

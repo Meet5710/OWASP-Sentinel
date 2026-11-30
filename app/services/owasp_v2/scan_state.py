@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from app.models.db.owasp_v2 import OWASPv2Scan, OWASPv2ToolExecution
 from app.services.owasp_v2.dependency_manager import PHASE_SPECS, PipelinePhase
+from app.services.owasp_v2.tool_registry import TOOL_REGISTRY
 from app.services.path_finder_state import state_store
 
 USER_SKIP_SENTINEL = "__USER_SKIP_REQUESTED__"
@@ -29,14 +30,14 @@ logger = logging.getLogger("sentinel.owasp_v2.state")
 class ScanStateManager:
     """Thread-safe, DB + Redis backed live progress tracker for one V2 scan."""
 
-    def __init__(self, scan_id: str, total_tools: int = 77) -> None:
+    def __init__(self, scan_id: str, total_tools: int | None = None) -> None:
         self.scan_id = scan_id
         self._lock = threading.Lock()
         self._cancelled = False
         self._status = "RUNNING"
         self._current_phase: PipelinePhase = PipelinePhase.TARGET_VALIDATION
         self._current_tool: Optional[str] = None
-        self._total_tools = total_tools
+        self._total_tools = int(total_tools if total_tools is not None else TOOL_REGISTRY.total_tools)
         self._applicable_tools = 0
         self._completed_tools = 0
         self._failed_tools = 0

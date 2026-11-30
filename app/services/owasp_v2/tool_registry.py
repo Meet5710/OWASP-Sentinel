@@ -76,6 +76,9 @@ class ToolDefinition:
     requires_tech: Optional[str] = None
     requires_intrusive_auth: bool = False
     owasp_categories: list[str] = field(default_factory=list)
+    repository: str = ""
+    installation_method: str = ""
+    installed_version: str = ""
     argv_builder: Optional[Callable[[Any], list[str]]] = None
 
     def to_metadata_dict(self) -> dict[str, Any]:
@@ -97,6 +100,9 @@ class ToolDefinition:
             "enabled": self.enabled,
             "skip_reason": self.skip_reason,
             "owasp_categories": self.owasp_categories,
+            "repository": self.repository,
+            "installation_method": self.installation_method,
+            "installed_version": self.installed_version,
         }
 
 
@@ -180,6 +186,91 @@ def _argv_testssl(target_info: Any) -> list[str]:
         "--connect-timeout", "8", "--openssl-timeout", "8",
         "--vulnerable", "--headers", endpoint,
     ]
+
+
+def _argv_wapiti(target_info: Any) -> list[str]:
+    url = target_info.base_url
+    return [
+        "sh", "-c",
+        'OUT=$(mktemp -d); wapiti -u "$1" --flush-session --no-bugreport -d 2 -f json -o "$OUT/report.json"; '
+        'rc=$?; [ -f "$OUT/report.json" ] && cat "$OUT/report.json"; rm -rf "$OUT"; exit $rc',
+        "_", url,
+    ]
+
+
+def _argv_sslyze(target_info: Any) -> list[str]:
+    port = target_info.port or 443
+    return ["sslyze", "--json_out=-", "--quiet", f"{target_info.hostname}:{port}"]
+
+
+def _argv_ssrfmap(target_info: Any) -> list[str]:
+    req_file = getattr(target_info, "request_file", "") or "/tmp/request.txt"
+    param = getattr(target_info, "ssrf_param", "") or "url"
+    return ["ssrfmap", "-r", req_file, "-p", param]
+
+
+def _argv_kiterunner(target_info: Any) -> list[str]:
+    return [
+        "kr", "brute", target_info.base_url,
+        "-w", "/usr/share/seclists/Discovery/Web-Content/api/api-endpoints.txt",
+        "-d", "0", "-x", "10", "-o", "json", "-q",
+    ]
+
+
+def _argv_inql(target_info: Any) -> list[str]:
+    gurls = getattr(target_info, "graphql_urls", []) or []
+    target_gql = gurls[0] if gurls else target_info.base_url
+    return [
+        "sh", "-c",
+        'OUT=$(mktemp -d); inql -t "$1" -o "$OUT" --no-generate-html --no-generate-queries; '
+        'rc=$?; find "$OUT" -maxdepth 2 -type f; [ -f "$OUT/schema.json" ] && head -c 60000 "$OUT/schema.json"; rm -rf "$OUT"; exit $rc',
+        "_", target_gql,
+    ]
+
+
+def _argv_graphql_cop(target_info: Any) -> list[str]:
+    gurls = getattr(target_info, "graphql_urls", []) or []
+    target_gql = gurls[0] if gurls else target_info.base_url
+    return ["graphql-cop", "-t", target_gql, "-o", "json"]
+
+
+def _argv_schemathesis(target_info: Any) -> list[str]:
+    surls = getattr(target_info, "api_schema_urls", []) or []
+    gurls = getattr(target_info, "graphql_urls", []) or []
+    loc = surls[0] if surls else (gurls[0] if gurls else (getattr(target_info, "source_path", "") or target_info.base_url))
+    return ["schemathesis", "run", loc, "--checks", "all", "--rate-limit", "60/m"]
+
+
+def _argv_semgrep(target_info: Any) -> list[str]:
+    src = getattr(target_info, "source_path", "") or "."
+    return ["semgrep", "scan", "--config", "auto", "--json", "--quiet", src]
+
+
+def _argv_gitleaks(target_info: Any) -> list[str]:
+    src = getattr(target_info, "source_path", "") or "."
+    return ["gitleaks", "detect", "-s", src, "--no-git", "--redact=100", "-f", "json", "-r", "-"]
+
+
+def _argv_grype(target_info: Any) -> list[str]:
+    tgt = getattr(target_info, "image_ref", "") or getattr(target_info, "source_path", "") or "."
+    return ["grype", tgt, "-o", "json", "-q"]
+
+
+def _argv_osv_scanner(target_info: Any) -> list[str]:
+    src = getattr(target_info, "source_path", "") or "."
+    return ["osv-scanner", "scan", "source", "-r", src, "-f", "json"]
+
+
+def _argv_cloudfox(target_info: Any) -> list[str]:
+    prov = getattr(target_info, "cloud_provider", "") or "aws"
+    if prov not in ("aws", "azure", "gcp"):
+        prov = "aws"
+    return ["cloudfox", prov, "all-checks"]
+
+
+def _argv_kubescape(target_info: Any) -> list[str]:
+    ktgt = getattr(target_info, "k8s_target", "") or getattr(target_info, "source_path", "") or getattr(target_info, "image_ref", "") or "."
+    return ["kubescape", "scan", ktgt, "-f", "json"]
 
 
 _TOOL_DEFINITIONS: list[ToolDefinition] = [
@@ -1063,6 +1154,217 @@ _TOOL_DEFINITIONS: list[ToolDefinition] = [
         version_args=["-V"], input_requirements=["local_disk_image"],
         enabled=False, skip_reason="Requires a local filesystem or disk image file.",
     ),
+
+    # ---------- Tool IDs #78-#90 Expansion (13 Verified New Tools) ----------
+    ToolDefinition(
+        name="wapiti", display_name="Wapiti", category="Web Application Security",
+        description="Black-box web application vulnerability scanner (SQLi, XSS, SSRF, file disclosure)",
+        phase=PipelinePhase.VULNERABILITY_DETECTION, target_type=TargetType.URL,
+        risk_level=RiskLevel.MEDIUM, binary_name="wapiti",
+        command_args=["wapiti", "-u", "{url}", "--flush-session", "--no-bugreport", "-d", "2", "-f", "json"],
+        version_args=["--version"],
+        input_requirements=["reachable_http_url"],
+        dependencies=["TECHNOLOGY_IDENTIFICATION"],
+        applicability_conditions={"requires_web": True},
+        output_format="json",
+        owasp_categories=["A01", "A02", "A03", "A05", "A10"],
+        repository="https://github.com/wapiti-scanner/wapiti",
+        installation_method="apt (kali-rolling)", installed_version="3.2.10",
+        argv_builder=_argv_wapiti,
+    ),
+    ToolDefinition(
+        name="sslyze", display_name="SSLyze", category="Web Application Security",
+        description="Fast TLS/SSL configuration, certificate, cipher, Heartbleed, and ROBOT analyzer",
+        phase=PipelinePhase.CRYPTOGRAPHIC_ASSESSMENT, target_type=TargetType.HOST,
+        risk_level=RiskLevel.PASSIVE, binary_name="sslyze",
+        command_args=["sslyze", "--json_out=-", "--quiet", "{host}:{port}"],
+        version_args=["-h"],
+        input_requirements=["https_or_tls_port"],
+        dependencies=["PORT_AND_SERVICE_ENUM"],
+        applicability_conditions={"requires_tls": True},
+        output_format="json",
+        owasp_categories=["A02", "A04", "A07"],
+        repository="https://github.com/nabla-c0d3/sslyze",
+        installation_method="apt (kali-rolling)", installed_version="6.3.1",
+        argv_builder=_argv_sslyze,
+    ),
+    ToolDefinition(
+        name="ssrfmap", display_name="SSRFmap", category="Web Application Security",
+        description="Automatic SSRF vulnerability assessment from raw HTTP requests",
+        phase=PipelinePhase.INJECTION_ASSESSMENT, target_type=TargetType.URL,
+        risk_level=RiskLevel.HIGH, binary_name="ssrfmap",
+        command_args=["ssrfmap", "-r", "/tmp/request.txt", "-p", "url"],
+        version_args=["-h"],
+        input_requirements=["http_request_file", "ssrf_parameter"],
+        dependencies=["WEB_CONTENT_ENUMERATION"],
+        applicability_conditions={"requires_web": True, "requires_request_file": True},
+        requires_intrusive_auth=True,
+        output_format="text",
+        owasp_categories=["A10"],
+        repository="https://github.com/swisskyrepo/SSRFmap",
+        installation_method="uv venv (/opt/ssrfmap, Python 3.12)", installed_version="git-main",
+        argv_builder=_argv_ssrfmap,
+    ),
+    ToolDefinition(
+        name="kiterunner", display_name="Kiterunner", category="API & GraphQL Security",
+        description="Contextual API endpoint and hidden route discovery engine (kr)",
+        phase=PipelinePhase.WEB_CONTENT_ENUMERATION, target_type=TargetType.URL,
+        risk_level=RiskLevel.LOW, binary_name="kr",
+        command_args=["kr", "brute", "{url}", "-w", "/usr/share/seclists/Discovery/Web-Content/api/api-endpoints.txt", "-d", "0", "-x", "10", "-o", "json", "-q"],
+        version_args=["version"],
+        input_requirements=["reachable_http_url"],
+        dependencies=["TECHNOLOGY_IDENTIFICATION"],
+        applicability_conditions={"requires_web": True},
+        output_format="jsonl",
+        owasp_categories=["A01", "A05"],
+        repository="https://github.com/assetnote/kiterunner",
+        installation_method="GitHub Release v1.0.2", installed_version="1.0.2",
+        argv_builder=_argv_kiterunner,
+    ),
+    ToolDefinition(
+        name="inql", display_name="InQL", category="API & GraphQL Security",
+        description="GraphQL schema introspection and query documentation scanner",
+        phase=PipelinePhase.WEB_CONTENT_ENUMERATION, target_type=TargetType.URL,
+        risk_level=RiskLevel.PASSIVE, binary_name="inql",
+        command_args=["inql", "-t", "{url}"],
+        version_args=["-h"],
+        input_requirements=["graphql_endpoint_or_schema"],
+        dependencies=["TECHNOLOGY_IDENTIFICATION"],
+        applicability_conditions={"requires_web": True, "requires_graphql": True},
+        output_format="json",
+        owasp_categories=["A01", "A05"],
+        repository="https://github.com/doyensec/inql",
+        installation_method="uv tool (Python 3.12)", installed_version="4.0.5",
+        argv_builder=_argv_inql,
+    ),
+    ToolDefinition(
+        name="graphql-cop", display_name="GraphQL Cop", category="API & GraphQL Security",
+        description="GraphQL security misconfiguration, introspection, batching & DoS auditor",
+        phase=PipelinePhase.SECURITY_MISCONFIG_ASSESSMENT, target_type=TargetType.URL,
+        risk_level=RiskLevel.LOW, binary_name="graphql-cop",
+        command_args=["graphql-cop", "-t", "{url}", "-o", "json"],
+        version_args=["-h"],
+        input_requirements=["graphql_endpoint"],
+        dependencies=["TECHNOLOGY_IDENTIFICATION", "WEB_CONTENT_ENUMERATION"],
+        applicability_conditions={"requires_web": True, "requires_graphql": True},
+        output_format="json",
+        owasp_categories=["A01", "A02", "A05"],
+        repository="https://github.com/dolevf/graphql-cop",
+        installation_method="uv venv (/opt/graphql-cop, Python 3.12)", installed_version="git-main",
+        argv_builder=_argv_graphql_cop,
+    ),
+    ToolDefinition(
+        name="schemathesis", display_name="Schemathesis", category="API & GraphQL Security",
+        description="Property-based OpenAPI & GraphQL specification security tester",
+        phase=PipelinePhase.VULNERABILITY_DETECTION, target_type=TargetType.URL,
+        risk_level=RiskLevel.MEDIUM, binary_name="schemathesis",
+        command_args=["schemathesis", "run", "{url}", "--checks", "all"],
+        version_args=["--version"],
+        input_requirements=["openapi_or_graphql_schema"],
+        dependencies=["WEB_CONTENT_ENUMERATION"],
+        applicability_conditions={"requires_web": True, "requires_api_schema": True},
+        output_format="text",
+        owasp_categories=["A01", "A03", "A05"],
+        repository="https://github.com/schemathesis/schemathesis",
+        installation_method="uv tool (Python 3.12)", installed_version="4.34.4",
+        argv_builder=_argv_schemathesis,
+    ),
+    ToolDefinition(
+        name="semgrep", display_name="Semgrep", category="Source Code & Dependency Security",
+        description="Static Application Security Testing (SAST) across 30+ languages",
+        phase=PipelinePhase.SPECIALIZED_ASSESSMENT, target_type=TargetType.LOCAL_FILE,
+        risk_level=RiskLevel.PASSIVE, binary_name="semgrep",
+        command_args=["semgrep", "scan", "--config", "auto", "--json", "--quiet", "."],
+        version_args=["--version"],
+        input_requirements=["local_source_directory"],
+        applicability_conditions={"supports_source_path": True, "requires_source_path": True},
+        output_format="json",
+        owasp_categories=["A01", "A03", "A04", "A06"],
+        repository="https://github.com/semgrep/semgrep",
+        installation_method="uv tool (Python 3.12)", installed_version="1.187.0",
+        skip_reason="Requires a local source code directory or Git repository path.",
+        argv_builder=_argv_semgrep,
+    ),
+    ToolDefinition(
+        name="gitleaks", display_name="Gitleaks", category="Source Code & Dependency Security",
+        description="Secret detection in Git history and local repositories (redacted output)",
+        phase=PipelinePhase.SPECIALIZED_ASSESSMENT, target_type=TargetType.LOCAL_FILE,
+        risk_level=RiskLevel.PASSIVE, binary_name="gitleaks",
+        command_args=["gitleaks", "detect", "-s", ".", "--no-git", "--redact=100", "-f", "json", "-r", "-"],
+        version_args=["version"],
+        input_requirements=["local_source_or_git_repo"],
+        applicability_conditions={"supports_source_path": True, "requires_source_path": True},
+        output_format="json",
+        owasp_categories=["A02", "A07"],
+        repository="https://github.com/gitleaks/gitleaks",
+        installation_method="apt (kali-rolling)", installed_version="8.26.0",
+        skip_reason="Requires a local source directory or Git repository path.",
+        argv_builder=_argv_gitleaks,
+    ),
+    ToolDefinition(
+        name="grype", display_name="Grype", category="Source Code & Dependency Security",
+        description="Container image, SBOM, and filesystem dependency vulnerability scanner",
+        phase=PipelinePhase.SPECIALIZED_ASSESSMENT, target_type=TargetType.LOCAL_FILE,
+        risk_level=RiskLevel.PASSIVE, binary_name="grype",
+        command_args=["grype", ".", "-o", "json", "-q"],
+        version_args=["version"],
+        input_requirements=["container_image_or_sbom_or_source_dir"],
+        applicability_conditions={"supports_source_path": True, "supports_container_image": True, "requires_container_or_repo": True},
+        output_format="json",
+        owasp_categories=["A03", "A06"],
+        repository="https://github.com/anchore/grype",
+        installation_method="GitHub Release v0.122.1", installed_version="0.122.1",
+        skip_reason="Requires a container image reference, SBOM file, or local directory.",
+        argv_builder=_argv_grype,
+    ),
+    ToolDefinition(
+        name="osv-scanner", display_name="OSV-Scanner", category="Source Code & Dependency Security",
+        description="Software Composition Analysis (SCA) against Google OSV vulnerability database",
+        phase=PipelinePhase.SPECIALIZED_ASSESSMENT, target_type=TargetType.LOCAL_FILE,
+        risk_level=RiskLevel.PASSIVE, binary_name="osv-scanner",
+        command_args=["osv-scanner", "scan", "source", "-r", ".", "-f", "json"],
+        version_args=["--version"],
+        input_requirements=["local_lockfiles_or_sbom"],
+        applicability_conditions={"supports_source_path": True, "requires_source_path": True},
+        output_format="json",
+        owasp_categories=["A03", "A06"],
+        repository="https://github.com/google/osv-scanner",
+        installation_method="GitHub Release v2.7.1", installed_version="2.7.1",
+        skip_reason="Requires local project lockfiles or source repository path.",
+        argv_builder=_argv_osv_scanner,
+    ),
+    ToolDefinition(
+        name="cloudfox", display_name="CloudFox", category="Cloud & Container Security",
+        description="Situational awareness & attack path auditing across AWS, Azure, and GCP",
+        phase=PipelinePhase.SPECIALIZED_ASSESSMENT, target_type=TargetType.CONTAINER,
+        risk_level=RiskLevel.PASSIVE, binary_name="cloudfox",
+        command_args=["cloudfox", "aws", "all-checks"],
+        version_args=["--version"],
+        input_requirements=["cloud_provider_credentials"],
+        applicability_conditions={"requires_cloud_context": True},
+        output_format="text",
+        owasp_categories=["A01", "A02", "A05"],
+        repository="https://github.com/BishopFox/cloudfox",
+        installation_method="GitHub Release v2.0.5", installed_version="2.0.5",
+        skip_reason="Requires configured cloud provider credentials/context (AWS/Azure/GCP).",
+        argv_builder=_argv_cloudfox,
+    ),
+    ToolDefinition(
+        name="kubescape", display_name="Kubescape", category="Cloud & Container Security",
+        description="Kubernetes cluster, YAML manifests, Helm charts & container security scanner",
+        phase=PipelinePhase.SPECIALIZED_ASSESSMENT, target_type=TargetType.LOCAL_FILE,
+        risk_level=RiskLevel.PASSIVE, binary_name="kubescape",
+        command_args=["kubescape", "scan", ".", "-f", "json"],
+        version_args=["version"],
+        input_requirements=["k8s_cluster_or_manifests_or_image"],
+        applicability_conditions={"supports_source_path": True, "supports_container_image": True, "requires_k8s_target": True},
+        output_format="json",
+        owasp_categories=["A01", "A02", "A05"],
+        repository="https://github.com/kubescape/kubescape",
+        installation_method="GitHub Release v4.0.21", installed_version="4.0.21",
+        skip_reason="Requires Kubernetes cluster context, YAML/Helm manifests, or container image.",
+        argv_builder=_argv_kubescape,
+    ),
 ]
 
 
@@ -1116,7 +1418,7 @@ class ToolRegistry:
         return argv
 
     def verify_executables_in_kali(self) -> dict[str, dict[str, Any]]:
-        """Verify actual binary paths inside sentinel_kali for all 77 registered tools."""
+        """Verify actual binary paths inside sentinel_kali for all registered tools."""
         bins = sorted({t.binary_name for t in self._tools.values()})
         for alias_list in TOOL_BINARY_ALIASES.values():
             for a in alias_list:

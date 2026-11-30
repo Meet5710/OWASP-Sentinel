@@ -46,6 +46,7 @@ class TargetInfo:
     is_http: bool = False
     is_git_repo: bool = False
     is_container_ref: bool = False
+    is_graphql: bool = False
 
     web_reachable: bool = False
     tls_reachable: bool = False
@@ -55,6 +56,14 @@ class TargetInfo:
     has_wordpress: bool = False
     discovered_urls: list[str] = field(default_factory=list)
     discovered_subdomains: list[str] = field(default_factory=list)
+    graphql_urls: list[str] = field(default_factory=list)
+    api_schema_urls: list[str] = field(default_factory=list)
+    source_path: str = ""
+    image_ref: str = ""
+    k8s_target: str = ""
+    cloud_provider: str = ""
+    request_file: str = ""
+    ssrf_param: str = ""
     sample_param_url: str = ""
     primary_service_keyword: str = ""
     jwt_token: str = ""
@@ -73,6 +82,7 @@ class TargetInfo:
             "is_ip": self.is_ip,
             "is_domain": self.is_domain,
             "is_private_or_local": self.is_private_or_local,
+            "is_graphql": self.is_graphql,
             "web_reachable": self.web_reachable,
             "tls_reachable": self.tls_reachable,
             "open_ports": sorted(self.open_ports),
@@ -80,6 +90,8 @@ class TargetInfo:
             "has_wordpress": self.has_wordpress,
             "discovered_urls_count": len(self.discovered_urls),
             "discovered_subdomains_count": len(self.discovered_subdomains),
+            "graphql_urls_count": len(self.graphql_urls),
+            "api_schema_urls_count": len(self.api_schema_urls),
         }
 
 
@@ -90,7 +102,12 @@ def parse_target(raw_target: str, allow_intrusive: bool = True) -> TargetInfo:
 
     if cleaned.startswith(("docker:", "container:")):
         info.is_container_ref = True
-        info.hostname = cleaned.split(":", 1)[1].split(":")[0]
+        info.image_ref = cleaned.split(":", 1)[1].strip()
+        info.hostname = info.image_ref.split(":")[0]
+        return info
+
+    if cleaned.startswith(("/", "./", "../")):
+        info.source_path = cleaned
         return info
 
     if "://" in cleaned:
@@ -110,6 +127,14 @@ def parse_target(raw_target: str, allow_intrusive: bool = True) -> TargetInfo:
         if parsed.query:
             info.base_url += f"?{parsed.query}"
             info.sample_param_url = info.base_url
+        low_path = info.path.lower()
+        if any(g in low_path for g in ("/graphql", "/graphiql", "/v1/graphql", "/api/graphql")):
+            info.is_graphql = True
+            if info.base_url not in info.graphql_urls:
+                info.graphql_urls.append(info.base_url)
+        if any(s in low_path for s in ("openapi.json", "swagger.json", "openapi.yaml", "swagger.yaml", "/api-docs", "schema.json", "schema.yaml")):
+            if info.base_url not in info.api_schema_urls:
+                info.api_schema_urls.append(info.base_url)
     else:
         host_port = cleaned.split("/")[0]
         if ":" in host_port and not host_port.startswith("["):
@@ -183,15 +208,29 @@ def enrich_target_from_output(info: TargetInfo, tool_name: str, stdout: str) -> 
         if "wordpress" in info.detected_technologies:
             info.has_wordpress = True
 
-    if tname in ("katana", "gospider", "waybackurls", "gau", "gobuster", "feroxbuster", "dirsearch", "ffuf"):
+    if tname in ("katana", "gospider", "waybackurls", "gau", "gobuster", "feroxbuster", "dirsearch", "ffuf", "kiterunner"):
         for m in re.finditer(r"https?://[^\s\"'<>]+", stdout):
             u = m.group(0).rstrip(".,;)")
             if info.hostname in u and u not in info.discovered_urls:
                 info.discovered_urls.append(u)
+                low_u = u.lower()
+                if any(g in low_u for g in ("/graphql", "/graphiql", "/v1/graphql")) and u not in info.graphql_urls:
+                    info.graphql_urls.append(u)
+                    info.is_graphql = True
+                if any(s in low_u for s in ("openapi.json", "swagger.json", "openapi.yaml", "/api-docs", "swagger-ui")) and u not in info.api_schema_urls:
+                    info.api_schema_urls.append(u)
                 if "?" in u and "=" in u and not info.sample_param_url:
                     info.sample_param_url = u
             if len(info.discovered_urls) >= 200:
                 break
+
+    if tname == "graphw00f":
+        low_out = stdout.lower()
+        if "detected" in low_out or "engine:" in low_out or "graphql" in low_out and "not detected" not in low_out:
+            info.is_graphql = True
+            info.detected_technologies.add("GraphQL")
+            if info.base_url and not info.graphql_urls:
+                info.graphql_urls.append(info.base_url.rstrip("/") + "/graphql")
 
     if tname in ("subfinder", "amass", "dnsrecon", "fierce", "dnsenum", "theharvester") and info.is_domain:
         dom_re = re.compile(rf"\b([a-zA-Z0-9_-]+\.)+{re.escape(info.hostname)}\b")
@@ -227,7 +266,10 @@ def check_tool_applicability(
     cond = tool.applicability_conditions or {}
 
     if tool.target_type == TargetType.LOCAL_FILE:
-        return False, "Requires a local binary, disk image, memory dump, or IaC directory."
+        if not (cond.get("supports_source_path") and target_info.source_path) and not (
+            cond.get("supports_container_image") and target_info.is_container_ref
+        ):
+            return False, tool.skip_reason or "Requires a local binary, source repository, SBOM, disk image, or IaC directory."
 
     if tool.target_type == TargetType.USERNAME:
         return False, "Requires a target username string rather than a network/web target."
@@ -238,8 +280,33 @@ def check_tool_applicability(
     if cond.get("requires_git_repo") and not target_info.is_git_repo:
         return False, f"Target '{target_info.raw_input}' is not a Git repository URL."
 
-    if cond.get("requires_container_or_repo") and not (target_info.is_container_ref or target_info.is_git_repo):
-        return False, f"Target '{target_info.raw_input}' is neither a container image nor a Git repository."
+    if cond.get("requires_container_or_repo") and not (
+        target_info.is_container_ref or target_info.is_git_repo or target_info.source_path
+    ):
+        return False, f"Target '{target_info.raw_input}' is neither a container image, Git repository, nor local source directory."
+
+    if cond.get("requires_request_file") and not (target_info.request_file and target_info.ssrf_param):
+        return False, "Requires a raw HTTP request file (-r) and SSRF target parameter (-p)."
+
+    if cond.get("requires_graphql") and not (target_info.is_graphql or target_info.graphql_urls):
+        return False, "No GraphQL endpoint or schema detected on target."
+
+    if cond.get("requires_api_schema") and not (
+        target_info.api_schema_urls or target_info.graphql_urls or target_info.source_path
+    ):
+        return False, "No OpenAPI/Swagger or GraphQL schema URL/file discovered for API testing."
+
+    if cond.get("requires_source_path") and not target_info.source_path:
+        return False, "Requires a local source code directory, lockfile, or Git repository path; inapplicable to remote web/IP targets."
+
+    if cond.get("requires_cloud_context") and not target_info.cloud_provider:
+        return False, "Requires configured cloud provider credentials/context (AWS/Azure/GCP)."
+
+    if cond.get("requires_k8s_target") and not (
+        target_info.k8s_target or target_info.source_path or target_info.is_container_ref
+        or any(p in target_info.open_ports for p in (6443, 10250))
+    ):
+        return False, "Requires Kubernetes cluster context, YAML/Helm manifests, or container image input."
 
     if cond.get("target_type") == "domain" and (target_info.is_ip or target_info.is_private_or_local):
         return False, f"Domain-only DNS/OSINT tool skipped for IP or private/local target '{target_info.hostname}'."
