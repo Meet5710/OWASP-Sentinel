@@ -315,23 +315,23 @@
       <div class="arch-flow">
         <div class="arch-node">
           <div class="step">1. Frontend UI (Browser)</div>
-          <h3>React 19 + TypeScript + Vite</h3>
-          <p>Renders tabs (Overview, Subdomain Finder, Path Finder, SQL, XSSpect, Kali Pentester). Sends REST requests to <code>/api/v1/*</code>.</p>
+          <h3>React 19 + TypeScript + Vite 8</h3>
+          <p>Renders 10 active tabs (Overview, Target Assessment, Kali Pentester, OWASP Findings, History, Taxonomy, Coverage, Schedules, PoC, Audit) with IndexedDB history &amp; live output search.</p>
         </div>
         <div class="arch-node">
           <div class="step">2. Backend API (Python)</div>
           <h3>FastAPI + Uvicorn (:8001)</h3>
-          <p>Receives API calls, validates inputs with Pydantic, enforces scope/SSRF rules, and dispatches scans or queries.</p>
+          <p>Validates inputs with Pydantic, enforces scope/SSRF rules, orchestrates the 15-phase OWASP V2 pipeline, and streams async Kali jobs &amp; /tmp reports.</p>
         </div>
         <div class="arch-node">
           <div class="step">3. Storage &amp; Queue</div>
           <h3>SQLAlchemy + SQLite/Postgres + Redis/Celery</h3>
-          <p>Stores assets, scan jobs, findings, OWASP taxonomy, schedules, and audit logs. Celery + Redis run scheduled background tasks.</p>
+          <p>Stores assets, scan jobs, OWASP V2 executions, findings, OWASP taxonomy (2003–2025), schedules, and audit logs. Celery + Redis run scheduled background tasks.</p>
         </div>
         <div class="arch-node">
           <div class="step">4. Execution &amp; OSINT</div>
-          <h3>Kali Docker (:5001) + External APIs</h3>
-          <p>Runs 76 Kali tools (nmap, sqlmap, nuclei, gobuster, commix, jaeles, etc.) inside <code>sentinel_kali</code>, plus live OSINT/DNS lookups.</p>
+          <h3>Kali Docker (:5001) + Assetnote / SecLists</h3>
+          <p>Runs 90 Kali tools across 9 categories (nmap, sqlmap, nuclei, subfinder, amass v5.1.1, xsrfprobe, wapiti, sslyze, semgrep, gitleaks, grype, cloudfox, kubescape, etc.) inside <code>sentinel_kali</code>.</p>
         </div>
       </div>
     </section>
@@ -445,11 +445,11 @@
           {
             name: 'Pytest (v8.3.3)',
             sub: 'Testing Framework',
-            why: 'Automated security & regression tests verifying SSRF blocking, Soft-404 filtering, Path Finder cancellation, and scanner safeguards.',
-            where: 'tests/test_route_checker.py, tests/test_path_finder_safeguards.py',
+            why: 'Automated security & regression tests verifying OWASP V2 15-phase pipeline, 90 Kali tools, Amass/Subfinder 100k+ parsing, SSRF blocking, and Soft-404 filtering.',
+            where: 'tests/test_owasp_v2_pipeline.py, tests/test_route_checker.py, tests/test_path_finder_safeguards.py',
             links: [
-              { label: 'Open test_route_checker.py', href: `${BASE}/tests/test_route_checker.py`, kind: 'file' },
-              { label: 'Open safeguards tests', href: `${BASE}/tests/test_path_finder_safeguards.py`, kind: 'file' }
+              { label: 'Open test_owasp_v2_pipeline.py', href: `${BASE}/tests/test_owasp_v2_pipeline.py`, kind: 'file' },
+              { label: 'Open test_route_checker.py', href: `${BASE}/tests/test_route_checker.py`, kind: 'file' }
             ]
           }
         ]
@@ -500,6 +500,15 @@
             ]
           },
           {
+            name: 'OWASPv2Scan, OWASPv2ToolExecution & OWASPv2CoverageEntry',
+            sub: '15-Phase Pipeline & Coverage Tables',
+            why: 'Persists sequential OWASP V2 pipeline runs, per-tool stdout/stderr (up to 50 MB), execution status, skip reasons, and category coverage.',
+            where: 'app/models/db/owasp_v2.py',
+            links: [
+              { label: 'Open owasp_v2.py', href: `${BASE}/app/models/db/owasp_v2.py`, kind: 'file' }
+            ]
+          },
+          {
             name: 'Taxonomy, Rule, Schedule, History, Audit',
             sub: 'Governance & Intelligence Tables',
             why: 'Tracks OWASP Top 10 editions (2017/2021/2025), detection rules, cron schedules, patch verification history, and full audit trail events.',
@@ -529,12 +538,22 @@
           },
           {
             name: '/api/v1/kali/*',
-            sub: 'Kali Pentester Arsenal API (76 Tools)',
-            why: 'Lists all 76 categorized Kali tools (/tools), checks live container binary availability (/status), monitors running processes (/logs), and runs commands (/execute).',
-            where: 'app/api/v1/endpoints/kali.py',
+            sub: 'Kali Pentester Arsenal API (90 Tools / 9 Categories)',
+            why: 'Lists all 90 categorized Kali tools (/tools), runs sync/async jobs (/execute, /execute-async, /jobs/{id}, /cancel) with up to 100 MB report hydration, and serves /tmp output files (/files, /files/content).',
+            where: 'app/api/v1/endpoints/kali.py, app/kali_bridge.py',
             links: [
               { label: 'Open kali.py', href: `${BASE}/app/api/v1/endpoints/kali.py`, kind: 'file' },
               { label: 'Live /kali/tools', href: 'http://127.0.0.1:8001/api/v1/kali/tools', kind: 'live' }
+            ]
+          },
+          {
+            name: '/api/v1/owasp-v2/*',
+            sub: 'OWASP V2 15-Phase Sequential Pipeline API',
+            why: 'Starts, monitors, cancels, skips tools in, and retrieves full stdout/stderr and scan history for the 90-tool sequential OWASP Top 10 pipeline.',
+            where: 'app/api/v1/endpoints/owasp_v2.py, app/services/owasp_v2/',
+            links: [
+              { label: 'Open owasp_v2.py', href: `${BASE}/app/api/v1/endpoints/owasp_v2.py`, kind: 'file' },
+              { label: 'Open orchestrator.py', href: `${BASE}/app/services/owasp_v2/orchestrator.py`, kind: 'file' }
             ]
           },
           {
@@ -645,24 +664,25 @@
       {
         id: 'external',
         title: '5. External APIs, OSINT Feeds & Kali Docker Container',
-        badge: 'Docker + 76 Kali Tools + OSINT',
+        badge: 'Docker + 90 Kali Tools + Wordlists',
         badgeClass: 'rose',
         items: [
           {
             name: 'Unified Kali Linux Docker Container (sentinel_kali)',
             sub: 'Port 5001:5000 & 1080:1080 (SOCKS)',
-            why: 'Isolates 76 real Linux pentesting tools (nmap, masscan, rustscan, autorecon, sqlmap, nuclei, gobuster, feroxbuster, ffuf, dirsearch, commix, nosqlmap, jaeles, wpscan, dalfox, whatweb, hydra, john, hashcat, ghidra, trivy, prowler, etc.) safely inside Docker.',
-            where: 'docker/kali/Dockerfile, docker-compose.yml',
+            why: 'Isolates 90 real Linux pentesting tools (nmap, masscan, rustscan, autorecon, amass v5.1.1, subfinder, sqlmap, nuclei, gobuster, feroxbuster, ffuf, dirsearch, xsrfprobe, wapiti, sslyze, ssrfmap, kiterunner, inql, graphql-cop, schemathesis, semgrep, gitleaks, grype, osv-scanner, cloudfox, kubescape, etc.) with 1M-line / 128 MB job buffering.',
+            where: 'docker/kali/Dockerfile, docker/kali/amass-post.py, docker-compose.yml',
             links: [
               { label: 'Open Kali Dockerfile', href: `${BASE}/docker/kali/Dockerfile`, kind: 'file' },
+              { label: 'Open amass-post.py', href: `${BASE}/docker/kali/amass-post.py`, kind: 'file' },
               { label: 'Container /live', href: 'http://127.0.0.1:5001/live', kind: 'live' }
             ]
           },
           {
-            name: 'SecLists & Dirb Wordlists',
-            sub: 'Inside sentinel_kali (/usr/share/seclists)',
-            why: 'Supplies industry-standard wordlists like raft-large-directories.txt (62k entries), big.txt (20k), and rockyou.txt for fuzzing & brute-forcing.',
-            where: 'app/api/v1/endpoints/kali.py, app/kali_bridge.py',
+            name: 'SecLists, Dirb & Assetnote DNS Wordlists',
+            sub: 'Inside sentinel_kali (/usr/share/seclists & /usr/share/wordlists/dns)',
+            why: 'Supplies raft-large-directories.txt, rockyou.txt, and the 2,009,866-entry Assetnote DNS wordlist (/usr/share/wordlists/dns/assetnote-dns.txt) for active Amass & massdns subdomain discovery.',
+            where: 'docker/kali/Dockerfile, app/api/v1/endpoints/kali.py, app/kali_bridge.py',
             links: [
               { label: 'Open kali.py', href: `${BASE}/app/api/v1/endpoints/kali.py`, kind: 'file' }
             ]
@@ -732,16 +752,15 @@
             ]
           },
           {
-            name: 'Security Tabs (KaliPentester, PathFinder, SubdomainFinder, SQL, XSSpect, Findings)',
-            sub: '21 Modular React Components',
-            why: 'Each security workflow has its own dedicated UI workspace, terminal output viewer, history log, and live status monitor.',
-            where: 'frontend/src/components/',
+            name: 'Active Dashboard Tabs (KaliPentester, ScanHistory, Findings, Overview, TargetAssessment, PoC)',
+            sub: '10 Active Sidebar Tabs + IndexedDB History & Search',
+            why: 'Powers the 90-tool Kali Pentester (Default/Deep/Custom profiles, terminal search bar, /tmp file viewer/downloader), target-scoped OWASP Findings, and ScanHistoryTab with full IndexedDB output restoration & modal search.',
+            where: 'frontend/src/components/, frontend/src/utils/scanHistoryStorage.ts',
             links: [
               { label: 'KaliPentesterTab.tsx', href: `${BASE}/frontend/src/components/KaliPentesterTab.tsx`, kind: 'file' },
-              { label: 'PathFinderTab.tsx', href: `${BASE}/frontend/src/components/PathFinderTab.tsx`, kind: 'file' },
-              { label: 'SubdomainFinderTab.tsx', href: `${BASE}/frontend/src/components/SubdomainFinderTab.tsx`, kind: 'file' },
-              { label: 'SQLTab.tsx', href: `${BASE}/frontend/src/components/SQLTab.tsx`, kind: 'file' },
-              { label: 'XSSpectTab.tsx', href: `${BASE}/frontend/src/components/XSSpectTab.tsx`, kind: 'file' }
+              { label: 'ScanHistoryTab.tsx', href: `${BASE}/frontend/src/components/ScanHistoryTab.tsx`, kind: 'file' },
+              { label: 'FindingsTab.tsx', href: `${BASE}/frontend/src/components/FindingsTab.tsx`, kind: 'file' },
+              { label: 'scanHistoryStorage.ts', href: `${BASE}/frontend/src/utils/scanHistoryStorage.ts`, kind: 'file' }
             ]
           }
         ]
@@ -790,12 +809,13 @@
             ]
           },
           {
-            name: 'Browser fetch(), EventSource, localStorage, URL',
+            name: 'Browser fetch(), IndexedDB, localStorage, URL',
             sub: 'Built-in Browser / JS APIs',
-            why: 'fetch() calls backend APIs, EventSource streams real-time scan updates, localStorage persists UI preferences/history, and URL parses target domains.',
-            where: 'frontend/src/services/api.ts, KaliPentesterTab.tsx, PathFinderTab.tsx',
+            why: 'fetch() calls backend APIs, IndexedDB (sentinel_kali_history_db_v1) persists 100k+ line tool outputs across refreshes, localStorage stores UI preferences/history metadata, and URL parses target domains.',
+            where: 'frontend/src/services/api.ts, scanHistoryStorage.ts, KaliPentesterTab.tsx, ScanHistoryTab.tsx',
             links: [
               { label: 'Open api.ts', href: `${BASE}/frontend/src/services/api.ts`, kind: 'file' },
+              { label: 'Open scanHistoryStorage.ts', href: `${BASE}/frontend/src/utils/scanHistoryStorage.ts`, kind: 'file' },
               { label: 'MDN Fetch Docs', href: 'https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API', kind: 'docs' }
             ]
           }

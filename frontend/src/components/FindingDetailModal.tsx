@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import { motion } from 'framer-motion';
 import {
   AlertTriangle,
@@ -356,23 +357,23 @@ export const FindingDetailModal: React.FC<FindingDetailModalProps> = ({
     }
   };
 
-  return (
+  const modalContent = (
     <motion.div
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       transition={{ duration: 0.16 }}
       onClick={onClose}
-      className="fixed inset-0 z-50 overflow-y-auto modal-dimmed-backdrop"
+      className="fixed inset-0 z-[9999] overflow-y-auto bg-slate-900/35 dark:bg-slate-950/75 backdrop-blur-sm"
     >
-      <div className="min-h-full flex items-start justify-center p-3 sm:p-6 md:p-8">
+      <div className="min-h-full flex items-start justify-center p-2 sm:p-4 md:p-6">
         <motion.div
-          initial={{ opacity: 0, scale: 0.97, y: 12 }}
+          initial={{ opacity: 0, scale: 0.98, y: 10 }}
           animate={{ opacity: 1, scale: 1, y: 0 }}
-          exit={{ opacity: 0, scale: 0.97, y: 12 }}
+          exit={{ opacity: 0, scale: 0.98, y: 10 }}
           transition={{ type: 'spring', stiffness: 450, damping: 32 }}
           onClick={(e) => e.stopPropagation()}
-          className="relative w-full max-w-5xl rounded-3xl p-6 sm:p-8 space-y-6 my-4 sm:my-8 bg-white dark:bg-[#0c101d] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-white/[0.14] shadow-2xl text-left"
+          className="relative w-full max-w-6xl rounded-2xl sm:rounded-3xl p-5 sm:p-8 space-y-6 my-2 sm:my-4 bg-white dark:bg-[#0c101d] text-slate-900 dark:text-slate-100 border border-slate-200/90 dark:border-white/[0.12] shadow-2xl text-left"
         >
           {/* Sticky Header */}
           <div className="sticky -top-3 sm:-top-6 md:-top-8 z-30 bg-white/95 dark:bg-[#0c101d]/95 backdrop-blur-md -mx-6 sm:-mx-8 -mt-6 sm:-mt-8 p-6 sm:p-8 rounded-t-3xl border-b border-slate-200 dark:border-white/[0.08] shadow-sm">
@@ -491,8 +492,11 @@ export const FindingDetailModal: React.FC<FindingDetailModalProps> = ({
             </div>
             <div>
               <span className="text-slate-500 dark:text-slate-400 block text-[11px]">Target Host / IP</span>
-              <span className="font-mono font-semibold text-cyan-700 dark:text-cyan-300 mt-1 block truncate">
-                {bundle?.target?.host || asset?.host || ev.target_host || 'N/A'} ({resolvedIp})
+              <span className="font-mono font-semibold text-cyan-700 dark:text-cyan-300 mt-1 block break-all">
+                {bundle?.target?.host || asset?.host || ev.target_host || 'N/A'}
+              </span>
+              <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400 block">
+                IP: {resolvedIp}
               </span>
             </div>
             <div>
@@ -510,6 +514,19 @@ export const FindingDetailModal: React.FC<FindingDetailModalProps> = ({
               <span className="text-[10px] text-emerald-500">{formatRelativeTime(finding.last_seen_at)}</span>
             </div>
           </div>
+
+          {/* Vulnerability Overview & Technical Description */}
+          {finding.description && (
+            <div className="p-4 rounded-2xl bg-slate-50/90 dark:bg-slate-900/45 border border-slate-200 dark:border-white/[0.08] space-y-1.5">
+              <div className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 flex items-center gap-2">
+                <Shield className="w-3.5 h-3.5 text-indigo-500" />
+                <span>Technical Description &amp; Security Impact</span>
+              </div>
+              <p className="text-xs sm:text-[13px] text-slate-700 dark:text-slate-300 leading-relaxed">
+                {finding.description}
+              </p>
+            </div>
+          )}
 
           {/* CVEs / CWEs if present */}
           {(cves.length > 0 || cwes.length > 0) && (
@@ -568,21 +585,21 @@ export const FindingDetailModal: React.FC<FindingDetailModalProps> = ({
                 {affectedUrls.map((url) => (
                   <div
                     key={url}
-                    className="rounded-xl px-3 py-2 bg-[#06080f] border border-cyan-500/30 flex items-center justify-between gap-2 text-xs font-mono"
+                    className="rounded-xl px-3 py-2 bg-white dark:bg-slate-900/90 border border-cyan-200 dark:border-cyan-500/30 flex items-center justify-between gap-2 text-xs font-mono shadow-xs"
                   >
-                    <code className="text-emerald-400 break-all select-all">{url}</code>
+                    <code className="text-cyan-800 dark:text-emerald-400 font-semibold break-all select-all">{url}</code>
                     <div className="flex items-center gap-1.5 shrink-0">
                       <CopyButton
                         text={url}
                         label="Copy"
-                        className="bg-white/5 hover:bg-white/15 text-cyan-300"
+                        className="bg-cyan-50 hover:bg-cyan-100 text-cyan-800 border border-cyan-200 dark:bg-white/5 dark:hover:bg-white/15 dark:text-cyan-300 dark:border-white/10"
                       />
                       {url.startsWith('http') && (
                         <a
                           href={url}
                           target="_blank"
                           rel="noreferrer"
-                          className="p-1.5 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300"
+                          className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 dark:bg-white/5 dark:hover:bg-white/15 dark:text-slate-300"
                           title="Open URL in new tab"
                         >
                           <ExternalLink className="w-3.5 h-3.5" />
@@ -598,23 +615,23 @@ export const FindingDetailModal: React.FC<FindingDetailModalProps> = ({
           {/* 3. Authentic Kali Tool Detections, Corroborating Tools & Full Real Outputs */}
           <div
             id="sec-tools"
-            className="border border-emerald-400/50 dark:border-emerald-500/35 bg-slate-900 text-slate-100 rounded-2xl p-5 space-y-4 shadow-xl"
+            className="border border-emerald-200 dark:border-emerald-500/35 bg-emerald-50/40 dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded-2xl p-5 space-y-4 shadow-sm"
           >
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/10 pb-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-emerald-200/80 dark:border-white/10 pb-3">
               <div>
                 <div className="flex items-center space-x-2">
-                  <Wrench className="w-4 h-4 text-emerald-400" />
-                  <h3 className="text-sm font-bold text-white uppercase tracking-wider">
+                  <Wrench className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white uppercase tracking-wider">
                     Verified Tool Detections &amp; Full Real Scanner Output
                   </h3>
                   {contributingTools.length > 1 && (
-                    <span className="px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[10px] font-mono font-bold">
+                    <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 text-[10px] font-mono font-bold">
                       {contributingTools.length} TOOLS CORROBORATED
                     </span>
                   )}
                 </div>
-                <p className="text-[11px] text-slate-400 mt-0.5 font-mono">
-                  Discovering Tools: <span className="text-emerald-300 font-bold">{contributingTools.join(', ') || 'N/A'}</span>
+                <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5 font-mono">
+                  Discovering Tools: <span className="text-emerald-700 dark:text-emerald-300 font-bold">{contributingTools.join(', ') || 'N/A'}</span>
                   {bundle?.v2_scan_id ? ` • OWASP Scan ${bundle.v2_scan_id}` : ` • Scan ${finding.scan_id}`}
                 </p>
               </div>
@@ -632,15 +649,15 @@ export const FindingDetailModal: React.FC<FindingDetailModalProps> = ({
                       onClick={() => setSelectedToolIdx(idx)}
                       className={`px-3 py-1.5 rounded-xl text-xs font-mono border transition cursor-pointer flex items-center space-x-2 ${
                         selected
-                          ? 'bg-emerald-500/25 border-emerald-400 text-emerald-200 font-bold shadow'
-                          : 'bg-white/[0.04] border-white/10 text-slate-300 hover:bg-white/[0.1]'
+                          ? 'bg-emerald-600 text-white border-emerald-500 font-bold shadow-sm'
+                          : 'bg-white dark:bg-white/[0.04] border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-300 hover:bg-emerald-50 dark:hover:bg-white/[0.1]'
                       }`}
                     >
                       <span>{rec.tool_name}</span>
                       {rec.phase_number ? (
-                        <span className="text-[10px] opacity-75">P{rec.phase_number}</span>
+                        <span className="text-[10px] opacity-80">P{rec.phase_number}</span>
                       ) : null}
-                      <span className="text-[10px] text-cyan-300">
+                      <span className={`text-[10px] ${selected ? 'text-emerald-100' : 'text-cyan-700 dark:text-cyan-300'}`}>
                         {Number(rec.duration_seconds || 0).toFixed(1)}s
                       </span>
                     </button>
@@ -651,15 +668,15 @@ export const FindingDetailModal: React.FC<FindingDetailModalProps> = ({
 
             {/* Structured Proof Highlights Extracted From Tool Output */}
             {structuredFacts.length > 0 && (
-              <div className="bg-black/50 border border-amber-500/30 rounded-xl p-3.5 space-y-2">
-                <div className="text-[11px] font-bold uppercase tracking-wider text-amber-300">
+              <div className="bg-white dark:bg-black/40 border border-amber-300/80 dark:border-amber-500/30 rounded-xl p-3.5 space-y-2.5">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
                   Extracted Technical Proof Summary
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs font-mono">
                   {structuredFacts.map((fact) => (
-                    <div key={fact.label} className="bg-slate-950/90 border border-white/10 rounded-lg p-2.5">
-                      <span className="text-[10px] uppercase text-slate-400 block mb-1">{fact.label}</span>
-                      <pre className="text-amber-200 whitespace-pre-wrap break-words text-[11px] max-h-36 overflow-y-auto">
+                    <div key={fact.label} className="bg-amber-50/50 dark:bg-slate-950/90 border border-amber-200/80 dark:border-white/10 rounded-lg p-2.5">
+                      <span className="text-[10px] uppercase font-bold text-slate-600 dark:text-slate-400 block mb-1">{fact.label}</span>
+                      <pre className="text-slate-800 dark:text-amber-200 whitespace-pre-wrap break-words text-[11px] max-h-36 overflow-y-auto">
                         {fact.value}
                       </pre>
                     </div>
@@ -671,33 +688,33 @@ export const FindingDetailModal: React.FC<FindingDetailModalProps> = ({
             {/* Selected Tool's Exact Command, Version, Metadata, Matched Excerpt & Whole Raw Output */}
             {activeRecord ? (
               <div className="space-y-3">
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono bg-black/40 p-3 rounded-xl border border-white/10">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-[11px] font-mono bg-white dark:bg-black/40 p-3.5 rounded-xl border border-slate-200 dark:border-white/10">
                   <div>
-                    <span className="text-slate-400 block text-[10px]">Tool Binary &amp; Version</span>
-                    <span className="text-white font-bold">{activeRecord.tool_name}</span>
+                    <span className="text-slate-500 dark:text-slate-400 block text-[10px]">Tool Binary &amp; Version</span>
+                    <span className="text-slate-900 dark:text-white font-bold">{activeRecord.tool_name}</span>
                     {activeRecord.tool_version && (
-                      <span className="text-slate-400 block truncate" title={activeRecord.tool_version}>
+                      <span className="text-slate-500 dark:text-slate-400 block truncate" title={activeRecord.tool_version}>
                         {activeRecord.tool_version}
                       </span>
                     )}
                   </div>
                   <div>
-                    <span className="text-slate-400 block text-[10px]">Phase / Category</span>
-                    <span className="text-cyan-300 font-semibold">
+                    <span className="text-slate-500 dark:text-slate-400 block text-[10px]">Phase / Category</span>
+                    <span className="text-cyan-700 dark:text-cyan-300 font-semibold">
                       {activeRecord.phase_number
                         ? `Phase ${activeRecord.phase_number}: ${activeRecord.phase_name}`
                         : activeRecord.category || 'Kali Pentester'}
                     </span>
                   </div>
                   <div>
-                    <span className="text-slate-400 block text-[10px]">Status &amp; Exit Code</span>
-                    <span className="text-emerald-300 font-bold">
+                    <span className="text-slate-500 dark:text-slate-400 block text-[10px]">Status &amp; Exit Code</span>
+                    <span className="text-emerald-700 dark:text-emerald-300 font-bold">
                       {activeRecord.status || 'COMPLETED'} (exit {activeRecord.exit_code ?? 0})
                     </span>
                   </div>
                   <div>
-                    <span className="text-slate-400 block text-[10px]">Duration &amp; Output Size</span>
-                    <span className="text-white font-semibold">
+                    <span className="text-slate-500 dark:text-slate-400 block text-[10px]">Duration &amp; Output Size</span>
+                    <span className="text-slate-900 dark:text-white font-semibold">
                       {Number(activeRecord.duration_seconds || 0).toFixed(1)}s &bull;{' '}
                       {(activeRecord.stdout_length ?? activeStdout.length).toLocaleString()} bytes
                     </span>
@@ -705,7 +722,7 @@ export const FindingDetailModal: React.FC<FindingDetailModalProps> = ({
                 </div>
 
                 {/* Exact Real Command Ran Inside sentinel_kali */}
-                <div className="bg-black/70 rounded-xl p-3 border border-cyan-500/30 flex items-center justify-between gap-3">
+                <div className="kali-terminal-container bg-[#0d1117] rounded-xl p-3 border border-slate-700/60 flex items-center justify-between gap-3">
                   <div className="min-w-0 font-mono text-xs">
                     <span className="text-[10px] uppercase tracking-wider text-cyan-400 block mb-0.5">
                       Exact Command Executed in sentinel_kali
@@ -723,25 +740,25 @@ export const FindingDetailModal: React.FC<FindingDetailModalProps> = ({
 
                 {/* Focused Matched Proof Lines */}
                 {activeRecord.matched_excerpt && (
-                  <div className="bg-rose-950/25 border border-rose-500/30 rounded-xl p-3 space-y-1.5">
+                  <div className="bg-rose-50 dark:bg-rose-950/25 border border-rose-300 dark:border-rose-500/30 rounded-xl p-3 space-y-1.5">
                     <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-bold uppercase tracking-wider text-rose-300">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-rose-800 dark:text-rose-300">
                         Matched Vulnerability Proof From {activeRecord.tool_name}
                       </span>
                       <CopyButton
                         text={activeRecord.matched_excerpt}
                         label="Copy Match"
-                        className="bg-white/10 hover:bg-white/20 text-rose-200"
+                        className="bg-white dark:bg-white/10 hover:bg-rose-100 dark:hover:bg-white/20 text-rose-700 dark:text-rose-200 border border-rose-200 dark:border-white/10"
                       />
                     </div>
-                    <pre className="text-[11.5px] font-mono text-rose-100 whitespace-pre-wrap break-words max-h-48 overflow-y-auto">
+                    <pre className="text-[11.5px] font-mono text-rose-950 dark:text-rose-100 whitespace-pre-wrap break-words max-h-48 overflow-y-auto">
                       {activeRecord.matched_excerpt}
                     </pre>
                   </div>
                 )}
 
                 {/* Complete Whole Real Tool Output (STDOUT & STDERR) */}
-                <div className="bg-black/90 border border-white/15 rounded-xl overflow-hidden">
+                <div className="kali-terminal-container bg-[#0d1117] border border-slate-700/70 rounded-xl overflow-hidden">
                   <div className="px-3.5 py-2.5 bg-slate-950 border-b border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <span className="text-xs font-mono font-bold text-emerald-300 flex items-center space-x-2">
                       <Terminal className="w-3.5 h-3.5" />
@@ -1109,4 +1126,6 @@ export const FindingDetailModal: React.FC<FindingDetailModalProps> = ({
       </div>
     </motion.div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
 };
