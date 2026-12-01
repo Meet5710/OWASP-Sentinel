@@ -1451,8 +1451,73 @@ def parse_amass(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
     )]
 
 
+def parse_subfinder(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
+    """Parse Subfinder / Assetfinder line-delimited or JSONL subdomain output without artificial caps."""
+    from urllib.parse import urlparse
+
+    domain = urlparse(target).hostname or target.strip().lower()
+    domain = domain.split("/")[0].split(":")[0].lower()
+    if not domain:
+        return []
+
+    seen: set[str] = set()
+    sources: dict[str, set[str]] = {}
+    host_re = re.compile(r"^[a-z0-9](?:[a-z0-9\-_]{0,61}[a-z0-9])?(?:\.[a-z0-9\-_]+)+$")
+
+    for raw in (output or "").splitlines():
+        ln = raw.strip()
+        if not ln or ln.startswith(("#", "[INF]", "[WRN]", "[ERR]", "---", "===")):
+            continue
+        src = ""
+        cand = ln
+        if ln.startswith("{"):
+            try:
+                obj = json.loads(ln)
+                cand = str(obj.get("host") or obj.get("input") or "").strip().lower()
+                src = str(obj.get("source") or "").strip()
+            except ValueError:
+                continue
+        else:
+            cand = ln.split()[0].strip(".,;()[]").lower()
+        if (cand == domain or cand.endswith(f".{domain}")) and host_re.match(cand):
+            seen.add(cand)
+            if src:
+                sources.setdefault(cand, set()).add(src)
+
+    if not seen:
+        return []
+
+    sorted_hosts = sorted(seen)
+    total = len(sorted_hosts)
+    sample_hosts = sorted_hosts[:2000]
+    return [ParsedFinding(
+        tool_name="subfinder",
+        tool_execution_id=exec_id,
+        technical_issue_type="SUBFINDER_SUBDOMAIN_ENUMERATION",
+        issue_category="recon",
+        title=f"Subfinder Discovered {total:,} Subdomain(s)",
+        description=(
+            f"Passive subdomain discovery identified {total:,} unique hostname(s) under '{domain}'. "
+            "HTTP reachability is not assumed until probed separately."
+        ),
+        severity="INFO",
+        initial_confidence="INFORMATIONAL",
+        evidence={
+            "root_domain": domain,
+            "total_subdomains": total,
+            "discovered_hostnames": sample_hosts,
+            "truncated_evidence_list": total > len(sample_hosts),
+            "sample_sources": {h: sorted(sources[h]) for h in sample_hosts[:100] if h in sources},
+            "http_live_verified": False,
+        },
+        cwe_ids=[],
+    )]
+
+
 _EXTRA_PARSERS = {
     "amass": parse_amass,
+    "subfinder": parse_subfinder,
+    "assetfinder": parse_subfinder,
     "wapiti": parse_wapiti,
     "sslyze": parse_sslyze,
     "ssrfmap": parse_ssrfmap,

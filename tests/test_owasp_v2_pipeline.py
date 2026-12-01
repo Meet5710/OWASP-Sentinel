@@ -792,3 +792,53 @@ def test_amass_active_wordlist_command_auth_and_parser(client):
     recs = {r["hostname"]: r for r in parsed[0].evidence["records"]}
     assert recs["api.example.org"]["ips"] == ["93.184.216.35"]
     assert recs["api.example.org"]["sources"] == ["Brute"]
+
+
+def test_subfinder_unlimited_100k_output_and_parser(client):
+    """Verify Subfinder parses and returns 100,000+ subdomains without 2,000/3,000 line caps."""
+    from unittest.mock import MagicMock
+
+    big_subs = "\n".join(f"sub-{i}.example.org" for i in range(120_000))
+    parsed = parse_tool_output("subfinder", big_subs, "https://example.org", "exec-sub-120k")
+    assert len(parsed) == 1
+    assert parsed[0].technical_issue_type == "SUBFINDER_SUBDOMAIN_ENUMERATION"
+    assert parsed[0].evidence["total_subdomains"] == 120_000
+    assert parsed[0].evidence["http_live_verified"] is False
+
+    # Verify async Kali job polling hydrates complete output from report/log above 2000 lines
+    def fake_get(url, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.raise_for_status = lambda: None
+        if "/output" in url:
+            assert "lines=1000000" in url
+            resp.json.return_value = {"stdout": [f"sub-{i}.example.org" for i in range(2000)], "stderr": []}
+        else:
+            resp.json.return_value = {
+                "status": "succeeded",
+                "return_code": 0,
+                "output_truncated": True,
+                "output_path": "/app/tmp/jobs/job-120k.log",
+            }
+        return resp
+
+    post_resp = MagicMock()
+    post_resp.status_code = 200
+    post_resp.raise_for_status = lambda: None
+    post_resp.json.return_value = {"job_id": "job-120k"}
+
+    with patch("app.api.v1.endpoints.kali.requests.post", return_value=post_resp), \
+         patch("app.api.v1.endpoints.kali.requests.get", side_effect=fake_get), \
+         patch("app.api.v1.endpoints.kali.read_full_kali_job_log", return_value=big_subs), \
+         patch("app.api.v1.endpoints.kali.collect_report_payload_on_kali", return_value=big_subs), \
+         patch("app.api.v1.endpoints.kali.list_kali_output_files", return_value=[]):
+        start_r = client.post(
+            "/api/v1/kali/execute-async",
+            json={"tool": "subfinder", "target": "example.org", "extra_args": "-all -silent -o /tmp/subfinder_out.txt"},
+        )
+        assert start_r.status_code == 200
+        poll_r = client.get("/api/v1/kali/jobs/job-120k")
+        assert poll_r.status_code == 200
+        body = poll_r.json()
+        assert len(body["output"].splitlines()) == 120_000
+        assert body["findings_preview"][0]["title"] == "Subfinder Discovered 120,000 Subdomain(s)"

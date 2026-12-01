@@ -623,7 +623,7 @@ def collect_report_payload_on_kali(report_paths: list[str], fallback_stdout: str
             probe_files = [str(f["path"]) for f in listed if str(f.get("path", "")).endswith((".json", ".sarif"))][:3]
         for pf in probe_files:
             try:
-                fobj = read_kali_output_file(pf, max_bytes=2 * 1024 * 1024)
+                fobj = read_kali_output_file(pf, max_bytes=100_000_000)
                 txt = (fobj.get("text") or "").strip()
                 if txt:
                     return txt
@@ -1902,7 +1902,7 @@ print(json.dumps(files[:200]))
 
 def read_kali_output_file(
     file_path: str,
-    max_bytes: int = 50_000_000,
+    max_bytes: int = 200_000_000,
     preview_bytes: int | None = None,
 ) -> dict[str, object]:
     """Safely read a generated `/tmp/...` output file from sentinel_kali for view or download.
@@ -1993,3 +1993,34 @@ print(json.dumps({
         "raw_bytes": raw_bytes,
         "text": text_content,
     }
+
+
+def read_full_kali_job_log(output_path: str, max_bytes: int = 100_000_000) -> str:
+    """Read an untruncated background job log from sentinel_kali when its in-memory ring clipped."""
+    import base64
+
+    cleaned = posixpath.normpath((output_path or "").strip().replace("\\", "/"))
+    if not (cleaned.startswith("/app/tmp/jobs/") or cleaned.startswith("/tmp/")):
+        return ""
+    if ".." in cleaned.split("/"):
+        return ""
+
+    code = r"""
+import base64, os, sys
+req_path, max_b = sys.argv[1], int(sys.argv[2])
+real = os.path.realpath(req_path)
+if not (real.startswith("/app/tmp/jobs/") or real.startswith("/tmp/")) or not os.path.isfile(real):
+    sys.exit(0)
+with open(real, "rb") as fh:
+    raw = fh.read(max_b)
+sys.stdout.write(base64.b64encode(raw).decode("ascii"))
+"""
+    cmd = ["python3", "-c", code, cleaned, str(int(max_bytes))]
+    res = run_tool_on_kali(cmd, timeout=60)
+    b64_txt = (res.get("stdout") or "").strip()
+    if not b64_txt:
+        return ""
+    try:
+        return base64.b64decode(b64_txt).decode("utf-8", errors="replace")
+    except Exception:
+        return ""

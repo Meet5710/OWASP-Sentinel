@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import shlex
 import time
 import uuid
 from datetime import datetime, timezone
@@ -41,6 +42,7 @@ from app.kali_bridge import (
     get_kali_mcp_logs_and_processes,
     inspect_kali_tool_environment,
     list_kali_output_files,
+    read_full_kali_job_log,
     read_kali_output_file,
     redact_sensitive_output,
     run_tool_on_kali,
@@ -696,6 +698,12 @@ def _finalize_kali_execution(
             report_payload = redact_sensitive_output(
                 collect_report_payload_on_kali(report_paths, output_text)
             )
+            if (
+                tool_lower in ("subfinder", "assetfinder", "amass", "waybackurls", "gau")
+                and report_payload
+                and len(report_payload) > len(output_text)
+            ):
+                output_text = report_payload
         else:
             report_payload = output_text
 
@@ -759,12 +767,24 @@ def _finalize_kali_execution(
     )
 
 
+def _prepare_subfinder_clean_cmd(prep: dict[str, object], cmd_arg: object) -> object:
+    """Clear stale /tmp/subfinder_out.txt before running subfinder so prior targets never mix."""
+    if str(prep.get("tool") or "").lower() != "subfinder":
+        return cmd_arg
+    spec = prep.get("spec")
+    report_paths = list((spec or {}).get("report_paths") or []) if isinstance(spec, dict) else []
+    safe_rm = [f"rm -f {shlex.quote(rp)}" for rp in report_paths if isinstance(rp, str) and rp.startswith("/tmp/")]
+    if not safe_rm or not isinstance(cmd_arg, str):
+        return cmd_arg
+    return f"{' && '.join(safe_rm)} && {cmd_arg}"
+
+
 @router.post("/execute", response_model=KaliScanResult)
 def execute_kali_tool(request: KaliScanRequest, db: Session = Depends(get_db)):
     prep = _prepare_kali_execution(request, db)
     spec = prep["spec"]  # type: ignore[assignment]
     started_at = datetime.now(timezone.utc).isoformat()
-    result = run_tool_on_kali(spec["argv"])  # type: ignore[index]
+    result = run_tool_on_kali(_prepare_subfinder_clean_cmd(prep, spec["argv"]))  # type: ignore[index]
     ended_at = datetime.now(timezone.utc).isoformat()
     rc = int(result.get("returncode", 0))
     return _finalize_kali_execution(
@@ -786,7 +806,7 @@ def start_kali_tool_async(request: KaliScanRequest, db: Session = Depends(get_db
     prep = _prepare_kali_execution(request, db)
     spec = prep["spec"]  # type: ignore[assignment]
     base_url = get_kali_api_url()
-    cmd_arg = spec["argv"]  # type: ignore[index]
+    cmd_arg = _prepare_subfinder_clean_cmd(prep, spec["argv"])  # type: ignore[index]
     is_argv = isinstance(cmd_arg, list)
     exec_argv = (
         cmd_arg
@@ -851,19 +871,26 @@ def get_kali_job_status(job_id: str, db: Session = Depends(get_db)):
         st_resp = requests.get(f"{base_url}/api/jobs/{job_id}", headers=headers, timeout=10)
         st_resp.raise_for_status()
         st_data = st_resp.json()
-        out_resp = requests.get(f"{base_url}/api/jobs/{job_id}/output?lines=3000", headers=headers, timeout=10)
+        jstatus = str(st_data.get("status") or "running").lower()
+        is_terminal = jstatus in {"succeeded", "failed", "canceled", "timed_out", "orphaned"}
+        line_limit = 1_000_000 if is_terminal else 1000
+        out_resp = requests.get(f"{base_url}/api/jobs/{job_id}/output?lines={line_limit}", headers=headers, timeout=30)
         out_json = out_resp.json() if out_resp.status_code == 200 else {}
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Failed querying Kali job {job_id}: {exc}") from exc
 
-    stdout_txt = redact_sensitive_output("\n".join(str(x) for x in (out_json.get("stdout") or [])))
+    stdout_txt = "\n".join(str(x) for x in (out_json.get("stdout") or []))
+    if is_terminal and st_data.get("output_truncated") and st_data.get("output_path"):
+        full_log = read_full_kali_job_log(str(st_data["output_path"]))
+        if full_log and len(full_log) > len(stdout_txt):
+            stdout_txt = full_log
+    stdout_txt = redact_sensitive_output(stdout_txt)
     stderr_txt = redact_sensitive_output("\n".join(str(x) for x in (out_json.get("stderr") or [])))
-    jstatus = str(st_data.get("status") or "running").lower()
     elapsed = round(time.monotonic() - float(meta["started_mono"]), 2)
     prep = meta["prep"]  # type: ignore[assignment]
     spec = prep["spec"]  # type: ignore[index]
 
-    if jstatus not in {"succeeded", "failed", "canceled", "timed_out", "orphaned"}:
+    if not is_terminal:
         return {
             "job_id": job_id,
             "status": "RUNNING",
@@ -938,7 +965,7 @@ def get_generated_output_file_content(
     try:
         info = read_kali_output_file(
             path,
-            max_bytes=50_000_000,
+            max_bytes=200_000_000,
             preview_bytes=None if download else 1_500_000,
         )
     except ValueError as exc:

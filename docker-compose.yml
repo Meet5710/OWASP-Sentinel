@@ -81,6 +81,8 @@ services:
       - API_LISTEN_HOST=0.0.0.0
       - API_PORT=5000
       - SOCKS_LISTEN_HOST=0.0.0.0
+      - JOB_OUTPUT_MAX_LINES=1000000
+      - JOB_OUTPUT_MAX_CHARS=134217728
     shm_size: 1gb
     cap_add:
       - NET_RAW

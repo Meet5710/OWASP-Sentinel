@@ -18,8 +18,8 @@ from app.services.owasp_v2.tool_executor import ToolExecutionRecord
 
 logger = logging.getLogger("sentinel.owasp_v2.collector")
 
-# Guard against multi-megabyte SQLite rows while retaining huge diagnostic logs (up to 1 MB per stream)
-_MAX_STREAM_CHARS = 1_000_000
+# Guard against runaway multi-hundred-MB rows while retaining 100k+ subdomain / scan streams (up to 50 MB)
+_MAX_STREAM_CHARS = 50_000_000
 
 
 class OutputCollector:

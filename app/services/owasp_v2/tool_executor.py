@@ -92,19 +92,25 @@ def _cancel_kali_job(base_url: str, job_id: str) -> None:
         logger.debug("Failed to cancel Kali job %s: %s", job_id, exc)
 
 
-def _fetch_kali_job_output(base_url: str, job_id: str) -> tuple[str, str]:
-    """Fetch captured stdout and stderr lines from a Kali job."""
+def _fetch_kali_job_output(base_url: str, job_id: str, job_meta: Optional[dict] = None) -> tuple[str, str]:
+    """Fetch complete captured stdout and stderr lines from a Kali job."""
     try:
         resp = requests.get(
-            f"{base_url}/api/jobs/{job_id}/output?lines=2000",
+            f"{base_url}/api/jobs/{job_id}/output?lines=1000000",
             headers=_HEADERS,
-            timeout=15,
+            timeout=30,
         )
         if resp.status_code == 200:
             data = resp.json()
             stdout_lines = data.get("stdout") or []
             stderr_lines = data.get("stderr") or []
-            out = _sanitize_terminal_output("\n".join(str(x) for x in stdout_lines))
+            out = "\n".join(str(x) for x in stdout_lines)
+            if job_meta and job_meta.get("output_truncated") and job_meta.get("output_path"):
+                from app.kali_bridge import read_full_kali_job_log
+                full_log = read_full_kali_job_log(str(job_meta["output_path"]))
+                if full_log and len(full_log) > len(out):
+                    out = full_log
+            out = _sanitize_terminal_output(out)
             err = _sanitize_terminal_output("\n".join(str(x) for x in stderr_lines))
             return out, err
     except Exception as exc:
@@ -245,7 +251,7 @@ def execute_tool_sequentially(
             time.sleep(1.0)
 
         # Fetch complete stdout/stderr even on timeout or cancel (never silently discard)
-        stdout_text, stderr_text = _fetch_kali_job_output(base_url, job_id)
+        stdout_text, stderr_text = _fetch_kali_job_output(base_url, job_id, job_meta)
         record.stdout = stdout_text
         record.stderr = stderr_text
         record.end_time = datetime.now(timezone.utc)

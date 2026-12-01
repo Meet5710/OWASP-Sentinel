@@ -26,7 +26,10 @@ import { formatExactDateTime, formatRelativeTime } from '../utils/formatters';
 import {
   type KaliToolHistoryEntry,
   type OwaspV2ScanSummary,
+  countNonEmptyOutputLines,
+  loadKaliHistoryEntryFullOutput,
   loadKaliToolHistory,
+  loadKaliToolHistoryAsync,
   saveKaliToolHistory,
   isV2ScanActive,
 } from '../utils/scanHistoryStorage';
@@ -133,6 +136,82 @@ export const ScanHistoryTab: React.FC<ScanHistoryTabProps> = ({
   const [inspectedOutput, setInspectedOutput] = useState<InspectedToolOutput | null>(null);
   const [loadingToolOutput, setLoadingToolOutput] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [modalSearchQuery, setModalSearchQuery] = useState('');
+  const [modalLineLimit, setModalLineLimit] = useState(25000);
+
+  useEffect(() => {
+    setModalSearchQuery('');
+    setModalLineLimit(25000);
+  }, [inspectedOutput]);
+
+  const modalComputed = useMemo(() => {
+    if (!inspectedOutput) {
+      return {
+        totalLines: 0,
+        filteredLinesCount: 0,
+        matchedCount: 0,
+        displayedStdout: '',
+        displayedStderr: '',
+        isWindowed: false,
+      };
+    }
+    const rawOut = inspectedOutput.stdout || '';
+    const rawErr = inspectedOutput.stderr || '';
+    const totalLines = countNonEmptyOutputLines(rawOut);
+    const q = modalSearchQuery.trim().toLowerCase();
+
+    if (q) {
+      const outMatches: string[] = [];
+      for (const ln of rawOut.split(/\r?\n/)) {
+        if (ln.toLowerCase().includes(q)) outMatches.push(ln);
+      }
+      const errMatches: string[] = [];
+      if (rawErr) {
+        for (const ln of rawErr.split(/\r?\n/)) {
+          if (ln.toLowerCase().includes(q)) errMatches.push(ln);
+        }
+      }
+      const slicedOut = outMatches.length > modalLineLimit ? outMatches.slice(0, modalLineLimit) : outMatches;
+      return {
+        totalLines,
+        filteredLinesCount: outMatches.length,
+        matchedCount: outMatches.length + errMatches.length,
+        displayedStdout: slicedOut.join('\n'),
+        displayedStderr: errMatches.slice(0, modalLineLimit).join('\n'),
+        isWindowed: outMatches.length > modalLineLimit,
+      };
+    }
+
+    if (totalLines <= modalLineLimit) {
+      return {
+        totalLines,
+        filteredLinesCount: totalLines,
+        matchedCount: 0,
+        displayedStdout: rawOut,
+        displayedStderr: rawErr,
+        isWindowed: false,
+      };
+    }
+    const splitLines = rawOut.split(/\r?\n/);
+    if (splitLines.length <= modalLineLimit) {
+      return {
+        totalLines,
+        filteredLinesCount: splitLines.length,
+        matchedCount: 0,
+        displayedStdout: rawOut,
+        displayedStderr: rawErr,
+        isWindowed: false,
+      };
+    }
+    return {
+      totalLines,
+      filteredLinesCount: splitLines.length,
+      matchedCount: 0,
+      displayedStdout: splitLines.slice(0, modalLineLimit).join('\n'),
+      displayedStderr: rawErr,
+      isWindowed: true,
+    };
+  }, [inspectedOutput, modalSearchQuery, modalLineLimit]);
 
   const fetchScans = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -151,17 +230,24 @@ export const ScanHistoryTab: React.FC<ScanHistoryTabProps> = ({
     fetchScans();
   }, [fetchScans]);
 
-  // Sync single-tool Kali history & pipeline scan history when updates happen elsewhere
+  // Sync single-tool Kali history (including full IndexedDB outputs) & pipeline scan history
   useEffect(() => {
-    const syncKaliHistory = () => setKaliHistory(loadKaliToolHistory());
+    let active = true;
+    const syncKaliHistory = () => {
+      loadKaliToolHistoryAsync().then((hydrated) => {
+        if (active) setKaliHistory(hydrated);
+      });
+    };
     const syncPipelineHistory = () => {
       fetchScans(true);
     };
+    syncKaliHistory();
     window.addEventListener('storage', syncKaliHistory);
     window.addEventListener('focus', syncKaliHistory);
     window.addEventListener('sentinel-kali-history-updated', syncKaliHistory);
     window.addEventListener('sentinel-scan-history-updated', syncPipelineHistory);
     return () => {
+      active = false;
       window.removeEventListener('storage', syncKaliHistory);
       window.removeEventListener('focus', syncKaliHistory);
       window.removeEventListener('sentinel-kali-history-updated', syncKaliHistory);
@@ -209,6 +295,33 @@ export const ScanHistoryTab: React.FC<ScanHistoryTabProps> = ({
       setLoadError(e?.message || 'Failed to load tool breakdown.');
     } finally {
       setLoadingToolsFor(null);
+    }
+  };
+
+  const openKaliHistoryEntry = async (h: KaliToolHistoryEntry) => {
+    setLoadingToolOutput(true);
+    try {
+      let fullOut = h.output;
+      let fullErr = h.stderr;
+      if (h.outputTruncatedPreview || !fullOut) {
+        const idbData = await loadKaliHistoryEntryFullOutput(h.id);
+        if (idbData && idbData.output.length >= (fullOut?.length || 0)) {
+          fullOut = idbData.output;
+          fullErr = idbData.stderr;
+        }
+      }
+      setInspectedOutput({
+        title: h.tool,
+        target: h.target,
+        status: h.returncode === 0 ? 'COMPLETED' : 'NON_ZERO_EXIT',
+        command: h.command,
+        durationSeconds: h.elapsed,
+        exitCode: h.returncode,
+        stdout: fullOut || '(no output)',
+        stderr: fullErr || '',
+      });
+    } finally {
+      setLoadingToolOutput(false);
     }
   };
 
@@ -739,31 +852,11 @@ export const ScanHistoryTab: React.FC<ScanHistoryTabProps> = ({
                 key={h.id}
                 role="button"
                 tabIndex={0}
-                onClick={() =>
-                  setInspectedOutput({
-                    title: h.tool,
-                    target: h.target,
-                    status: h.returncode === 0 ? 'COMPLETED' : 'NON_ZERO_EXIT',
-                    command: h.command,
-                    durationSeconds: h.elapsed,
-                    exitCode: h.returncode,
-                    stdout: h.output || '(no output)',
-                    stderr: h.stderr || '',
-                  })
-                }
+                onClick={() => openKaliHistoryEntry(h)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
-                    setInspectedOutput({
-                      title: h.tool,
-                      target: h.target,
-                      status: h.returncode === 0 ? 'COMPLETED' : 'NON_ZERO_EXIT',
-                      command: h.command,
-                      durationSeconds: h.elapsed,
-                      exitCode: h.returncode,
-                      stdout: h.output || '(no output)',
-                      stderr: h.stderr || '',
-                    });
+                    openKaliHistoryEntry(h);
                   }
                 }}
                 className="px-5 py-3 flex items-center justify-between gap-4 hover:bg-slate-50 dark:hover:bg-white/[0.03] transition cursor-pointer"
@@ -782,6 +875,11 @@ export const ScanHistoryTab: React.FC<ScanHistoryTabProps> = ({
                   </span>
                 </div>
                 <div className="flex items-center space-x-3 shrink-0 text-[11px] text-slate-400">
+                  {(h.outputLineCount ?? 0) > 0 && (
+                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-300">
+                      {(h.outputLineCount || 0).toLocaleString()} lines
+                    </span>
+                  )}
                   <span className="font-mono">{h.elapsed.toFixed(1)}s</span>
                   <span>{formatExactDateTime(h.timestamp)}</span>
                 </div>
@@ -857,22 +955,91 @@ export const ScanHistoryTab: React.FC<ScanHistoryTabProps> = ({
                     </button>
                   </div>
 
+                  {/* Modal Output Search Bar */}
+                  <div className="px-5 py-2 bg-slate-900/95 border-b border-white/10 flex flex-wrap items-center justify-between gap-2">
+                    <div className="relative flex-1 min-w-[220px]">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={modalSearchQuery}
+                        onChange={(e) => setModalSearchQuery(e.target.value)}
+                        placeholder="Search historical output (e.g. subdomain, keyword, IP)…"
+                        aria-label="Search historical tool output"
+                        className="w-full pl-8 pr-8 py-1.5 rounded-lg bg-black/40 border border-white/10 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:border-cyan-500/60 focus:outline-none transition"
+                      />
+                      {modalSearchQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setModalSearchQuery('')}
+                          title="Clear search"
+                          aria-label="Clear history output search"
+                          className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded hover:bg-white/10 text-slate-400 hover:text-white cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-400 shrink-0">
+                      {modalSearchQuery.trim() ? (
+                        <span className="px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                          {modalComputed.matchedCount.toLocaleString()}{' '}
+                          {modalComputed.matchedCount === 1 ? 'match' : 'matches'} /{' '}
+                          {modalComputed.totalLines.toLocaleString()} lines
+                        </span>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">
+                          {modalComputed.totalLines.toLocaleString()} total lines
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
                   <div className="p-5 overflow-y-auto space-y-4 font-mono text-xs flex-1 bg-slate-950">
                     <div>
                       <div className="text-[10px] uppercase tracking-wider text-slate-400 mb-1.5">
                         Stdout
                       </div>
                       <pre className="whitespace-pre-wrap break-words text-emerald-200 leading-relaxed">
-                        {inspectedOutput.stdout}
+                        {modalComputed.displayedStdout ||
+                          (modalSearchQuery.trim()
+                            ? `(no lines matching "${modalSearchQuery.trim()}")`
+                            : '(no stdout)')}
                       </pre>
                     </div>
-                    {inspectedOutput.stderr && (
+                    {modalComputed.isWindowed && (
+                      <div className="p-2.5 rounded-lg bg-slate-900 border border-white/10 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <span className="text-slate-300">
+                          Showing first <strong className="text-cyan-300">{modalLineLimit.toLocaleString()}</strong> of{' '}
+                          <strong className="text-emerald-300">
+                            {modalComputed.filteredLinesCount.toLocaleString()}
+                          </strong>{' '}
+                          {modalSearchQuery.trim() ? 'matching ' : ''}lines
+                        </span>
+                        <div className="flex items-center space-x-2">
+                          <button
+                            type="button"
+                            onClick={() => setModalLineLimit((prev) => prev + 50000)}
+                            className="px-2.5 py-1 rounded bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 border border-cyan-500/30 transition cursor-pointer"
+                          >
+                            +50,000 Lines
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setModalLineLimit(Number.MAX_SAFE_INTEGER)}
+                            className="px-2.5 py-1 rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-500/30 transition cursor-pointer"
+                          >
+                            Show All ({modalComputed.filteredLinesCount.toLocaleString()})
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {modalComputed.displayedStderr && (
                       <div>
                         <div className="text-[10px] uppercase tracking-wider text-rose-400 mb-1.5">
                           Stderr / Diagnostics
                         </div>
                         <pre className="whitespace-pre-wrap break-words text-rose-300 leading-relaxed">
-                          {inspectedOutput.stderr}
+                          {modalComputed.displayedStderr}
                         </pre>
                       </div>
                     )}
