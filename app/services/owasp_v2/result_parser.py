@@ -237,6 +237,16 @@ def parse_nikto(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
 
     header_lines: list[str] = []
     vuln_lines: list[str] = []
+    _dedicated_hdr_tokens = (
+        "strict-transport-security",
+        "hsts",
+        "content-security-policy",
+        "permissions-policy",
+        "feature-policy",
+        "without the httponly",
+        "without the secure",
+        "samesite",
+    )
     for line in output.splitlines():
         s = line.strip()
         if not s.startswith("+ "):
@@ -245,12 +255,13 @@ def parse_nikto(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
         bl = body.lower()
         if any(ign in bl for ign in ("target ip:", "target hostname:", "target port:", "start time:", "end time:", "host(s) tested")):
             continue
+        if any(tok in bl for tok in _dedicated_hdr_tokens):
+            # Handled as dedicated, granular findings by _extract_web_and_tls_details
+            continue
         if (
             "header is not set" in bl
             or "header is not present" in bl
             or "header missing:" in bl
-            or "without the httponly" in bl
-            or "without the secure" in bl
         ):
             header_lines.append(body)
         else:
@@ -466,7 +477,7 @@ def parse_testssl(output: str, target: str, exec_id: str) -> list[ParsedFinding]
 
     vulns: list[str] = []
     vuln_cves: list[str] = []
-    for name in ("heartbleed", "ccs", "ticketbleed", "robot", "sweet32", "poodle", "beast", "crime", "breach", "freak", "logjam", "drown"):
+    for name in ("heartbleed", "ccs", "ticketbleed", "robot", "poodle", "beast", "crime", "breach", "freak", "logjam", "drown"):
         if re.search(rf"\b{name}\b[^\n]*(?<!not\s)\bVULNERABLE\b", output, re.IGNORECASE):
             upper_name = name.upper()
             vulns.append(upper_name)
@@ -494,7 +505,7 @@ def parse_testssl(output: str, target: str, exec_id: str) -> list[ParsedFinding]
         ))
 
     deprecated: list[str] = []
-    for proto in ("SSLv2", "SSLv3", "TLS 1 ", "TLS 1.1"):
+    for proto in ("SSLv2", "SSLv3"):
         if re.search(rf"{re.escape(proto)}[^\n]*\boffered\b", output, re.IGNORECASE):
             deprecated.append(proto.strip())
     if deprecated:
@@ -1035,7 +1046,7 @@ def parse_sslyze(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
                 tool_name="sslyze",
                 tool_execution_id=exec_id,
                 technical_issue_type=code,
-                issue_category="crypto",
+                issue_category="cryptographic",
                 title=title[:240],
                 description=f"SSLyze TLS analysis on {host} reported: {title}.",
                 severity=sev,
@@ -1545,12 +1556,1147 @@ def parse_subfinder(output: str, target: str, exec_id: str) -> list[ParsedFindin
     )]
 
 
+def parse_sslscan(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
+    """Parse sslscan CLI output (additional TLS/SSL details are extracted by _extract_web_and_tls_details)."""
+    if not output.strip():
+        return []
+    findings: list[ParsedFinding] = []
+    deprecated: list[str] = []
+    for proto in ("SSLv2", "SSLv3"):
+        if re.search(rf"^\s*{re.escape(proto)}\s+enabled\b", output, re.MULTILINE | re.IGNORECASE):
+            deprecated.append(proto)
+    if deprecated:
+        findings.append(ParsedFinding(
+            tool_name="sslscan",
+            tool_execution_id=exec_id,
+            technical_issue_type="DEPRECATED_TLS_PROTOCOLS",
+            issue_category="cryptographic",
+            title=f"Deprecated TLS/SSL Protocols Enabled ({', '.join(deprecated)})",
+            description=f"sslscan detected deprecated protocol(s) enabled on {target}: {', '.join(deprecated)}.",
+            severity="MEDIUM",
+            initial_confidence="CONFIRMED",
+            evidence={"offered_protocols": deprecated},
+            cwe_ids=["CWE-326"],
+        ))
+    return findings
+
+
+def parse_theharvester(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
+    """Parse theHarvester output for hosts and emails (email disclosure extracted uniformly below)."""
+    if not output.strip():
+        return []
+    return []
+
+
+def _parse_semver(ver: str) -> tuple[int, int, int] | None:
+    m = re.match(r"^\s*(\d+)\.(\d+)(?:\.(\d+))?", ver)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+
+_WEB_TLS_DETAIL_TOOLS = frozenset({
+    "nikto", "testssl.sh", "sslyze", "sslscan", "nmap",
+    "whatweb", "nuclei", "httpx", "wapiti", "wpscan",
+    "theharvester", "retire", "wafw00f",
+})
+
+_SCANNER_EMAIL_DOMAINS = frozenset({
+    "cirt.net", "nmap.org", "testssl.sh", "projectdiscovery.io",
+    "w3.org", "mozilla.org", "apache.org", "openssl.org", "jquery.com",
+    "gnu.org", "ietf.org", "iana.org", "github.com",
+})
+
+
+def _extract_web_and_tls_details(
+    tool_name: str,
+    output: str,
+    target: str,
+    exec_id: str,
+    existing: list[ParsedFinding],
+) -> list[ParsedFinding]:
+    """Extract granular web/TLS/JS/cookie/disclosure findings when genuinely observed in tool output."""
+    t_low = tool_name.lower()
+    if t_low not in _WEB_TLS_DETAIL_TOOLS or not output.strip():
+        return []
+
+    seen_types = {f.technical_issue_type for f in existing}
+    extra: list[ParsedFinding] = []
+    lower = output.lower()
+
+    def _add(finding: ParsedFinding) -> None:
+        if finding.technical_issue_type not in seen_types:
+            seen_types.add(finding.technical_issue_type)
+            extra.append(finding)
+
+    # 1. Insecure Transportation Security Protocol Supported (TLS 1.0)
+    tls10_hits = [
+        ln.strip() for ln in output.splitlines()
+        if re.search(r"\btls\s*1(?:\.0)?\b", ln, re.IGNORECASE)
+        and re.search(r"\b(?:offered|enabled|accepted|supported)\b", ln, re.IGNORECASE)
+        and not re.search(r"\b(?:not offered|disabled|not supported|no ciphers|not enabled)\b", ln, re.IGNORECASE)
+        and not re.search(r"\btls\s*1\.[123]\b", ln, re.IGNORECASE)
+    ]
+    if not tls10_hits and t_low == "sslyze":
+        m_sslyze_10 = re.search(r'"tls_1_0_cipher_suites"\s*:\s*\{.*?"accepted_cipher_suites"\s*:\s*\[([^\]]+)\]', output, re.DOTALL)
+        if m_sslyze_10 and m_sslyze_10.group(1).strip():
+            tls10_hits.append("sslyze: tls_1_0_cipher_suites accepted_cipher_suites non-empty")
+    if tls10_hits:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="INSECURE_TLS_1_0", issue_category="cryptographic",
+            title="Insecure Transportation Security Protocol Supported (TLS 1.0)",
+            description=(
+                "The web server supports encryption through TLS 1.0, which was formally deprecated in March 2021 "
+                "due to inherent security issues and does not satisfy PCI-DSS 3.2(.1) strong cryptography requirements.\n"
+                "Impact: An attacker may exploit TLS 1.0 weaknesses to conduct man-in-the-middle (MitM) attacks and decrypt "
+                "communications between the affected service and clients."
+            ),
+            severity="MEDIUM", initial_confidence="CONFIRMED",
+            evidence={"protocol": "TLS 1.0", "matched_lines": tls10_hits[:5]},
+            cwe_ids=["CWE-326", "CWE-327"],
+            remediation="Disable TLS 1.0 (and TLS 1.1/SSLv3) on the web server/load balancer and enforce TLS 1.2 and TLS 1.3 only.",
+        ))
+
+    # 1b. Insecure Transportation Security Protocol Supported (TLS 1.1)
+    tls11_hits = [
+        ln.strip() for ln in output.splitlines()
+        if re.search(r"\btls\s*v?1\.1\b", ln, re.IGNORECASE)
+        and re.search(r"\b(?:offered|enabled|accepted|supported)\b", ln, re.IGNORECASE)
+        and not re.search(r"\b(?:not offered|disabled|not supported|no ciphers|not enabled)\b", ln, re.IGNORECASE)
+    ]
+    if not tls11_hits and t_low == "sslyze":
+        m_sslyze_11 = re.search(r'"tls_1_1_cipher_suites"\s*:\s*\{.*?"accepted_cipher_suites"\s*:\s*\[([^\]]+)\]', output, re.DOTALL)
+        if m_sslyze_11 and m_sslyze_11.group(1).strip():
+            tls11_hits.append("sslyze: tls_1_1_cipher_suites accepted_cipher_suites non-empty")
+    if tls11_hits:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="INSECURE_TLS_1_1", issue_category="cryptographic",
+            title="Insecure Transportation Security Protocol Supported (TLS 1.1)",
+            description=(
+                "The web server supports encryption through TLS 1.1, which was formally deprecated in March 2021 due to inherent security issues. "
+                "To comply with PCI-DSS and modern security baselines, TLS 1.2 or higher is required.\n"
+                "Impact: An attacker may exploit deprecated TLS 1.1 protocol behavior to conduct man-in-the-middle (MitM) attacks and decrypt client-server communications."
+            ),
+            severity="MEDIUM", initial_confidence="CONFIRMED",
+            evidence={"protocol": "TLS 1.1", "matched_lines": tls11_hits[:5]},
+            cwe_ids=["CWE-326", "CWE-327"],
+            remediation="Disable TLS 1.1 (alongside SSLv2/SSLv3/TLS 1.0) and enforce TLS 1.2 and TLS 1.3 only.",
+        ))
+
+    # 2. Host header attack
+    host_hits = [
+        ln.strip() for ln in output.splitlines()
+        if re.search(r"(?:host[\s_-]+header[\s_-]+(?:attack|injection)|x-forwarded-host[^\n]*(?:reflect|inject|poison)|arbitrary host header)", ln, re.IGNORECASE)
+        and not re.search(r"\b(?:not vulnerable|passed|ok|safe)\b", ln, re.IGNORECASE)
+    ]
+    if host_hits:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="HOST_HEADER_INJECTION", issue_category="access_control",
+            title="Host Header Attack",
+            description=(
+                "The application trusts the client-controlled HTTP Host (or X-Forwarded-Host) header when generating links, "
+                "script imports, redirects, or password reset URLs.\n"
+                "Impact: An attacker can manipulate the Host header to perform web cache poisoning, password reset poisoning, "
+                "or bypass virtual-host routing controls."
+            ),
+            severity="MEDIUM", initial_confidence="CONFIRMED",
+            evidence={"matched_lines": host_hits[:5]},
+            cwe_ids=["CWE-644", "CWE-20"],
+            remediation="Validate the HTTP Host header against a strict server-side allowlist of canonical hostnames and ignore untrusted X-Forwarded-Host headers.",
+        ))
+
+    # 3. HTTP Strict Transport Security (HSTS) Policy Not Enabled
+    hsts_hits = [
+        ln.strip() for ln in output.splitlines()
+        if re.search(r"(?:strict-transport-security|\bhsts\b)", ln, re.IGNORECASE)
+        and re.search(r"(?:not set|not present|missing|not enabled|not implemented|not defined|not offered|absent)", ln, re.IGNORECASE)
+    ]
+    if hsts_hits:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="MISSING_HSTS_HEADER", issue_category="cryptographic",
+            title="HTTP Strict Transport Security (HSTS) Policy Not Enabled",
+            description=(
+                "The Strict-Transport-Security HTTP response header is missing, so browsers are not instructed to enforce HTTPS-only connections.\n"
+                "Impact: Without HSTS, users remain vulnerable to SSL-stripping and downgrade man-in-the-middle (MitM) attacks."
+            ),
+            severity="MEDIUM", initial_confidence="CONFIRMED",
+            evidence={"missing_header": "Strict-Transport-Security", "matched_lines": hsts_hits[:5]},
+            cwe_ids=["CWE-319", "CWE-523"],
+            remediation="Add 'Strict-Transport-Security: max-age=31536000; includeSubDomains; preload' to all HTTPS responses.",
+        ))
+
+    # 4, 5, 6, 10. jQuery CVEs & Vulnerable JavaScript libraries
+    def _extract_js_versions(lib_pattern: str) -> list[str]:
+        versions: list[str] = []
+        # Match text formats (jquery/3.3.1, jquery-3.3.1, jQuery[3.3.1], jQuery v3.3.1)
+        # and WhatWeb JSON format ("jQuery":{"version":["3.3.1"]})
+        pat = (
+            rf"(?:{lib_pattern})(?:"
+            rf"[\s/:\[\"-]+|@|v|"
+            rf"\"?\s*:\s*\{{\s*\"version\"\s*:\s*\[\s*\""
+            rf")([0-9]+\.[0-9]+(?:\.[0-9]+)?)"
+        )
+        for m in re.finditer(pat, output, re.IGNORECASE):
+            if m.group(1) not in versions:
+                versions.append(m.group(1))
+        return versions
+
+    jquery_versions = _extract_js_versions(r"jquery")
+
+    parsed_jq = [(v, _parse_semver(v)) for v in jquery_versions]
+    parsed_jq = [(v, sv) for v, sv in parsed_jq if sv is not None]
+
+    vuln_js_libs: list[str] = []
+    for v, sv in parsed_jq:
+        if sv < (3, 5, 0):
+            vuln_js_libs.append(f"jQuery {v}")
+        if (1, 0, 3) <= sv < (3, 5, 0):
+            _add(ParsedFinding(
+                tool_name=tool_name, tool_execution_id=exec_id,
+                technical_issue_type="JQUERY_XSS_OPTION_INJECTION", issue_category="supply_chain",
+                title="jQuery Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting') Vulnerability",
+                description=(
+                    f"Detected jQuery {v} (affected range: >= 1.0.3 and < 3.5.0). Passing HTML containing <option> elements "
+                    "from untrusted sources to jQuery DOM manipulation methods (.html(), .append(), etc.) may execute untrusted JavaScript.\n"
+                    "Impact: Remote attackers can trigger DOM-based Cross-Site Scripting (XSS) in victim browsers."
+                ),
+                severity="MEDIUM", initial_confidence="CONFIRMED",
+                evidence={"library": "jQuery", "detected_version": v, "affected_range": ">= 1.0.3, < 3.5.0"},
+                cve_ids=["CVE-2020-11022"],
+                cwe_ids=["CWE-79"],
+                remediation="Upgrade jQuery to version 3.5.0 or later and sanitize untrusted HTML with DOMPurify.",
+            ))
+        if (2, 2, 0) <= sv < (3, 5, 0):
+            _add(ParsedFinding(
+                tool_name=tool_name, tool_execution_id=exec_id,
+                technical_issue_type="JQUERY_XSS_OPTIONS_MANIPULATION", issue_category="supply_chain",
+                title="jQuery Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting') Vulnerability (2.2.0–3.4.x)",
+                description=(
+                    f"Detected jQuery {v} (affected range: 2.2.0 through 3.x before 3.5.0). Cross-Site Scripting via "
+                    "untrusted HTML containing <option>/<options> elements passed to DOM manipulation APIs.\n"
+                    "Impact: Remote attackers can execute arbitrary JavaScript in the context of the victim's session."
+                ),
+                severity="MEDIUM", initial_confidence="CONFIRMED",
+                evidence={"library": "jQuery", "detected_version": v, "affected_range": ">= 2.2.0, < 3.5.0"},
+                cve_ids=["CVE-2020-11023"],
+                cwe_ids=["CWE-79"],
+                remediation="Upgrade jQuery to version 3.5.0 or later.",
+            ))
+        if sv < (3, 4, 0):
+            _add(ParsedFinding(
+                tool_name=tool_name, tool_execution_id=exec_id,
+                technical_issue_type="JQUERY_PROTOTYPE_POLLUTION", issue_category="supply_chain",
+                title="jQuery Improperly Controlled Modification of Object Prototype Attributes ('Prototype Pollution') Vulnerability",
+                description=(
+                    f"Detected jQuery {v} (affected range: < 3.4.0). jQuery.extend(true, {{}}, ...) mishandles enumerable __proto__ "
+                    "properties from unsanitized source objects, allowing native Object.prototype pollution.\n"
+                    "Impact: Attackers can inject properties into Object.prototype, leading to DOM XSS, logic bypass, or denial of service."
+                ),
+                severity="MEDIUM", initial_confidence="CONFIRMED",
+                evidence={"library": "jQuery", "detected_version": v, "affected_range": "< 3.4.0"},
+                cve_ids=["CVE-2019-11358"],
+                cwe_ids=["CWE-1321"],
+                remediation="Upgrade jQuery to version 3.4.0 (preferably >= 3.5.0) or later.",
+            ))
+        if sv < (3, 0, 0):
+            _add(ParsedFinding(
+                tool_name=tool_name, tool_execution_id=exec_id,
+                technical_issue_type="JQUERY_XSS_CROSS_DOMAIN_AJAX", issue_category="supply_chain",
+                title="jQuery Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting') Vulnerability (< 3.0.0)",
+                description=(
+                    f"Detected jQuery {v} (affected range: < 3.0.0). jQuery before 3.0.0 is vulnerable to Cross-site Scripting (XSS) attacks "
+                    "when a cross-domain Ajax request is performed without the dataType option, causing text/javascript responses to be executed.\n"
+                    "Impact: Untrusted cross-domain responses can execute arbitrary JavaScript in the user's browser."
+                ),
+                severity="MEDIUM", initial_confidence="CONFIRMED",
+                evidence={"library": "jQuery", "detected_version": v, "affected_range": "< 3.0.0"},
+                cve_ids=["CVE-2015-9251"],
+                cwe_ids=["CWE-79"],
+                remediation="Upgrade jQuery to version 3.0.0 (preferably >= 3.5.0) or later and explicitly specify dataType in Ajax calls.",
+            ))
+
+    # Bootstrap XSS vulnerabilities (< 4.1.2, < 3.4.0, < 3.4.1, 4.3.x < 4.3.1)
+    for b_ver in _extract_js_versions(r"bootstrap"):
+        b_sv = _parse_semver(b_ver)
+        if not b_sv:
+            continue
+        bs_cves: list[str] = []
+        bs_notes: list[str] = []
+        if b_sv < (4, 1, 2):
+            bs_cves.append("CVE-2018-14041")
+            bs_notes.append("Before 4.1.2: XSS possible in collapse data-parent attribute")
+        if b_sv < (3, 4, 0):
+            bs_cves.append("CVE-2018-20676")
+            bs_notes.append("Before 3.4.0: XSS possible in affix configuration target property")
+        if b_sv < (3, 4, 1) or ((4, 3, 0) <= b_sv < (4, 3, 1)):
+            bs_cves.append("CVE-2019-8331")
+            bs_notes.append("Before 3.4.1 / 4.3.x before 4.3.1: XSS possible in tooltip or popover data-template attribute")
+        if bs_cves:
+            _add(ParsedFinding(
+                tool_name=tool_name, tool_execution_id=exec_id,
+                technical_issue_type="BOOTSTRAP_XSS_VULNERABILITY", issue_category="supply_chain",
+                title="Bootstrap Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting') Vulnerability",
+                description=(
+                    f"Detected Bootstrap {b_ver}. " + "; ".join(bs_notes) + ".\n"
+                    "Impact: Attackers supplying crafted attributes/templates can execute arbitrary JavaScript in victim browsers."
+                ),
+                severity="MEDIUM", initial_confidence="CONFIRMED",
+                evidence={"library": "Bootstrap", "detected_version": b_ver, "affected_vectors": bs_notes},
+                cve_ids=bs_cves,
+                cwe_ids=["CWE-79"],
+                remediation="Upgrade Bootstrap to 3.4.1+ (for 3.x) or 4.3.1+ / 5.x and enable HTML sanitization.",
+            ))
+
+    # jQuery PrettyPhoto XSS (< 3.1.6)
+    pp_versions = _extract_js_versions(r"(?:jquery\.)?prettyphoto")
+    pp_vuln = [v for v in pp_versions if (_parse_semver(v) or (9, 9, 9)) < (3, 1, 6)]
+    if pp_vuln or re.search(r"jquery\.prettyphoto\.js|prettyphoto[^\n]*(?:xss|3\.1\.[0-5])", lower):
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="JQUERY_PRETTYPHOTO_XSS", issue_category="supply_chain",
+            title="jQuery PrettyPhoto Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting') Vulnerability",
+            description=(
+                f"Detected jQuery prettyPhoto ({', '.join(pp_vuln) if pp_vuln else 'js/jquery.prettyPhoto.js'}). "
+                "prettyPhoto before 3.1.6 is vulnerable to DOM-based Cross-Site Scripting via location.hash in js/jquery.prettyPhoto.js.\n"
+                "Impact: Attackers can craft malicious URLs that execute arbitrary JavaScript in victim browsers."
+            ),
+            severity="MEDIUM", initial_confidence="CONFIRMED" if pp_vuln else "POTENTIAL",
+            evidence={"library": "jQuery prettyPhoto", "detected_versions": pp_vuln or ["js/jquery.prettyPhoto.js"]},
+            cve_ids=["CVE-2015-9284"],
+            cwe_ids=["CWE-79"],
+            remediation="Upgrade jQuery prettyPhoto to 3.1.6 or later, or replace it with a maintained lightbox library.",
+        ))
+
+    # Lodash CVEs & vulnerabilities (< 4.17.21, < 4.17.20, < 4.17.12, < 4.17.11, < 4.17.5)
+    for l_ver in _extract_js_versions(r"lodash"):
+        l_sv = _parse_semver(l_ver)
+        if not l_sv:
+            continue
+        if l_sv < (4, 17, 21):
+            _add(ParsedFinding(
+                tool_name=tool_name, tool_execution_id=exec_id,
+                technical_issue_type="LODASH_COMMAND_INJECTION_TEMPLATE", issue_category="supply_chain",
+                title="Lodash Improper Neutralization of Special Elements used in a Command ('Command Injection') Vulnerability",
+                description=(
+                    f"Detected Lodash {l_ver} (affected range: < 4.17.21). Lodash versions prior to 4.17.21 are vulnerable to "
+                    "Command Injection via the _.template function.\n"
+                    "Impact: Untrusted template inputs or options can lead to arbitrary code/command execution."
+                ),
+                severity="HIGH", initial_confidence="CONFIRMED",
+                evidence={"library": "Lodash", "detected_version": l_ver, "affected_range": "< 4.17.21"},
+                cve_ids=["CVE-2021-23337"],
+                cwe_ids=["CWE-77", "CWE-94"],
+                remediation="Upgrade Lodash to version 4.17.21 or later.",
+            ))
+            _add(ParsedFinding(
+                tool_name=tool_name, tool_execution_id=exec_id,
+                technical_issue_type="LODASH_REDOS_TRIM", issue_category="supply_chain",
+                title="Lodash Regular Expression Denial of Service (ReDoS) Vulnerability",
+                description=(
+                    f"Detected Lodash {l_ver} (affected range: < 4.17.21). Lodash versions prior to 4.17.21 are vulnerable to "
+                    "Regular Expression Denial of Service (ReDoS) via the toNumber, trim, and trimEnd functions.\n"
+                    "Impact: Crafted long whitespace/numeric strings can cause CPU exhaustion and denial of service."
+                ),
+                severity="MEDIUM", initial_confidence="CONFIRMED",
+                evidence={"library": "Lodash", "detected_version": l_ver, "affected_range": "< 4.17.21"},
+                cve_ids=["CVE-2020-28500"],
+                cwe_ids=["CWE-1333", "CWE-400"],
+                remediation="Upgrade Lodash to version 4.17.21 or later.",
+            ))
+        if l_sv < (4, 17, 20):
+            _add(ParsedFinding(
+                tool_name=tool_name, tool_execution_id=exec_id,
+                technical_issue_type="LODASH_PROTOTYPE_POLLUTION_ZIPOBJECTDEEP", issue_category="supply_chain",
+                title="Lodash Improperly Controlled Modification of Object Prototype Attributes ('Prototype Pollution') Vulnerability",
+                description=(
+                    f"Detected Lodash {l_ver} (affected range: < 4.17.20). Prototype pollution attack is possible when using "
+                    "_.zipObjectDeep in Lodash before 4.17.20.\n"
+                    "Impact: Attackers can pollute Object.prototype properties, causing logic bypass, XSS, or DoS."
+                ),
+                severity="HIGH", initial_confidence="CONFIRMED",
+                evidence={"library": "Lodash", "detected_version": l_ver, "affected_range": "< 4.17.20"},
+                cve_ids=["CVE-2020-8203"],
+                cwe_ids=["CWE-1321"],
+                remediation="Upgrade Lodash to version 4.17.20 (preferably >= 4.17.21) or later.",
+            ))
+        if l_sv < (4, 17, 12):
+            _add(ParsedFinding(
+                tool_name=tool_name, tool_execution_id=exec_id,
+                technical_issue_type="LODASH_PROTOTYPE_POLLUTION_DEFAULTSDEEP", issue_category="supply_chain",
+                title="Lodash Prototype Pollution Vulnerability (defaultsDeep)",
+                description=(
+                    f"Detected Lodash {l_ver} (affected range: < 4.17.12). The defaultsDeep function can be tricked into "
+                    "adding or modifying properties of Object.prototype using a constructor payload.\n"
+                    "Impact: Polluting Object.prototype can alter application logic or enable XSS/RCE gadgets."
+                ),
+                severity="HIGH", initial_confidence="CONFIRMED",
+                evidence={"library": "Lodash", "detected_version": l_ver, "affected_range": "< 4.17.12"},
+                cve_ids=["CVE-2019-10744"],
+                cwe_ids=["CWE-1321"],
+                remediation="Upgrade Lodash to version 4.17.12 (preferably >= 4.17.21) or later.",
+            ))
+        if l_sv < (4, 17, 11):
+            _add(ParsedFinding(
+                tool_name=tool_name, tool_execution_id=exec_id,
+                technical_issue_type="LODASH_REDOS_DATE_HANDLER", issue_category="supply_chain",
+                title="Lodash Allocation of Resources Without Limits or Throttling Vulnerability",
+                description=(
+                    f"Detected Lodash {l_ver} (affected range: < 4.17.11). Uncontrolled Resource Consumption (CWE-400) in the Date handler "
+                    "when matching very long attacker-supplied strings with a regular expression.\n"
+                    "Impact: Denial of Service via excessive CPU/regex backtracking."
+                ),
+                severity="MEDIUM", initial_confidence="CONFIRMED",
+                evidence={"library": "Lodash", "detected_version": l_ver, "affected_range": "< 4.17.11"},
+                cve_ids=["CVE-2019-1010266"],
+                cwe_ids=["CWE-400"],
+                remediation="Upgrade Lodash to version 4.17.11 (preferably >= 4.17.21) or later.",
+            ))
+            _add(ParsedFinding(
+                tool_name=tool_name, tool_execution_id=exec_id,
+                technical_issue_type="LODASH_PROTOTYPE_POLLUTION_MERGE", issue_category="supply_chain",
+                title="Lodash CVE-2018-16487 Vulnerability (merge / mergeWith / defaultsDeep Prototype Pollution)",
+                description=(
+                    f"Detected Lodash {l_ver} (affected range: < 4.17.11). Functions merge, mergeWith, and defaultsDeep "
+                    "can be tricked into adding or modifying properties of Object.prototype.\n"
+                    "Impact: Prototype pollution across all JavaScript objects in the runtime."
+                ),
+                severity="HIGH", initial_confidence="CONFIRMED",
+                evidence={"library": "Lodash", "detected_version": l_ver, "affected_range": "< 4.17.11"},
+                cve_ids=["CVE-2018-16487"],
+                cwe_ids=["CWE-1321"],
+                remediation="Upgrade Lodash to version 4.17.11 (preferably >= 4.17.21) or later.",
+            ))
+        if l_sv < (4, 17, 5):
+            _add(ParsedFinding(
+                tool_name=tool_name, tool_execution_id=exec_id,
+                technical_issue_type="LODASH_MAID_PROTOTYPE_POLLUTION", issue_category="supply_chain",
+                title="Lodash CVE-2018-3721 Vulnerability (Modification of Assumed-Immutable Data)",
+                description=(
+                    f"Detected Lodash {l_ver} (affected range: < 4.17.5). Suffers from Modification of Assumed-Immutable Data (MAID) "
+                    "via defaultsDeep, merge, and mergeWith functions, allowing modification of Object.prototype via __proto__.\n"
+                    "Impact: Malicious inputs can add or modify properties that exist on all objects."
+                ),
+                severity="HIGH", initial_confidence="CONFIRMED",
+                evidence={"library": "Lodash", "detected_version": l_ver, "affected_range": "< 4.17.5"},
+                cve_ids=["CVE-2018-3721"],
+                cwe_ids=["CWE-1321"],
+                remediation="Upgrade Lodash to version 4.17.5 (preferably >= 4.17.21) or later.",
+            ))
+
+    # Other vulnerable JS libraries (Bootstrap < 4.3.1 / < 3.4.1, Lodash < 4.17.21, AngularJS 1.x, Moment < 2.29.4, Handlebars < 4.7.7)
+    js_checks = [
+        (r"bootstrap", "Bootstrap", lambda sv: sv < (3, 4, 1) or ((4, 0, 0) <= sv < (4, 3, 1))),
+        (r"lodash", "Lodash", lambda sv: sv < (4, 17, 21)),
+        (r"angular(?:js)?", "AngularJS", lambda sv: sv < (2, 0, 0)),
+        (r"moment", "Moment.js", lambda sv: sv < (2, 29, 4)),
+        (r"handlebars", "Handlebars", lambda sv: sv < (4, 7, 7)),
+    ]
+    for lib_pat, lib_name, is_vuln in js_checks:
+        for ver_str in _extract_js_versions(lib_pat):
+            sv = _parse_semver(ver_str)
+            if sv and is_vuln(sv):
+                label = f"{lib_name} {ver_str}"
+                if label not in vuln_js_libs:
+                    vuln_js_libs.append(label)
+
+    if vuln_js_libs or "vulnerable javascript" in lower:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="VULNERABLE_JAVASCRIPT_LIBRARIES", issue_category="supply_chain",
+            title="Vulnerable JavaScript Libraries",
+            description=(
+                f"One or more outdated/vulnerable client-side JavaScript libraries were detected ({', '.join(vuln_js_libs) or 'see evidence'}).\n"
+                "Impact: Known vulnerabilities in client-side libraries (such as XSS or prototype pollution) can be exploited in user browsers."
+            ),
+            severity="MEDIUM", initial_confidence="CONFIRMED",
+            evidence={"vulnerable_libraries": vuln_js_libs},
+            cwe_ids=["CWE-1104"],
+            remediation="Update all third-party JavaScript libraries to their latest supported, patched releases and enable Subresource Integrity (SRI) for CDN assets.",
+        ))
+
+    # 7. SSL Certificate Is About To Expire
+    expiring_hits: list[str] = []
+    for ln in output.splitlines():
+        if re.search(r"cert(?:ificate)?[^\n]*(?:is\s+about\s+to\s+expire|expir(?:es|ing)\s+soon)", ln, re.IGNORECASE):
+            expiring_hits.append(ln.strip())
+        else:
+            m_days = re.search(r"expires\s+in\s+(\d+)\s+days?", ln, re.IGNORECASE)
+            if m_days and 0 <= int(m_days.group(1)) <= 30:
+                expiring_hits.append(ln.strip())
+    if expiring_hits:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="SSL_CERTIFICATE_EXPIRING_SOON", issue_category="cryptographic",
+            title="SSL Certificate Is About To Expire",
+            description=(
+                "One of the TLS/SSL certificates (leaf or intermediate) used by the server is about to expire.\n"
+                "Impact: Once expired, browsers display security warnings and automated API/service clients may fail or reject TLS connections."
+            ),
+            severity="MEDIUM", initial_confidence="CONFIRMED",
+            evidence={"matched_lines": expiring_hits[:5]},
+            cwe_ids=["CWE-298"],
+            remediation="Renew the expiring leaf or intermediate TLS/SSL certificate immediately and automate certificate renewal (e.g., ACME/Certbot).",
+        ))
+
+    # 8. TLS/SSL Sweet32 attack
+    sweet32_hits = [
+        ln.strip() for ln in output.splitlines()
+        if (
+            re.search(r"\bSWEET32\b[^\n]*(?<!not\s)\bVULNERABLE\b", ln, re.IGNORECASE)
+            or (
+                re.search(r"\b(?:3DES|DES-CBC3|BF-CBC|IDEA-CBC|64-bit block)\b", ln, re.IGNORECASE)
+                and not re.search(r"\b(?:not offered|not vulnerable|disabled)\b", ln, re.IGNORECASE)
+            )
+        )
+    ]
+    if sweet32_hits:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="TLS_SWEET32_ATTACK", issue_category="cryptographic",
+            title="TLS/SSL Sweet32 Attack",
+            description=(
+                "The server supports 64-bit block ciphers (such as 3DES/Blowfish) in CBC mode, making HTTPS connections "
+                "susceptible to the Sweet32 birthday attack (CVE-2016-2183).\n"
+                "Impact: An attacker monitoring long-lived TLS connections can recover plaintext cookies or sensitive HTTP blocks."
+            ),
+            severity="MEDIUM", initial_confidence="CONFIRMED",
+            evidence={"matched_lines": sweet32_hits[:5]},
+            cve_ids=["CVE-2016-2183"],
+            cwe_ids=["CWE-326", "CWE-327"],
+            remediation="Disable all 64-bit block ciphers (3DES, DES, Blowfish, IDEA) in the TLS server configuration and prefer AES-GCM or ChaCha20-Poly1305.",
+        ))
+
+    # 9. TLS/SSL Weak Cipher Suites
+    weak_cipher_hits = [
+        ln.strip() for ln in output.splitlines()
+        if re.search(r"\b(?:RC4|EXPORT|NULL|ANON|ADH|AECDH|MD5|DES-CBC\b|weak cipher|least strength:\s*[C-F]\b)", ln, re.IGNORECASE)
+        and not re.search(r"\b(?:not offered|not vulnerable|disabled|none|0 ciphers)\b", ln, re.IGNORECASE)
+    ]
+    if weak_cipher_hits:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="TLS_WEAK_CIPHER_SUITES", issue_category="cryptographic",
+            title="TLS/SSL Weak Cipher Suites",
+            description=(
+                "The remote host supports TLS/SSL cipher suites with weak or insecure cryptographic properties (e.g., RC4, EXPORT, NULL, MD5, or weak key exchange).\n"
+                "Impact: Attackers can downgrade or break weak encryption to eavesdrop on or tamper with sensitive traffic."
+            ),
+            severity="MEDIUM", initial_confidence="CONFIRMED",
+            evidence={"weak_ciphers": weak_cipher_hits[:10]},
+            cwe_ids=["CWE-326", "CWE-327"],
+            remediation="Remove all weak/export/stream/CBC-SHA1 cipher suites and enforce AEAD suites (TLS_AES_256_GCM_SHA384, ECDHE-ECDSA/RSA-AES128/256-GCM-SHA256/384).",
+        ))
+
+    # 11. [Possible] Internal IP Address Disclosure
+    ip_hits: list[str] = []
+    for ln in output.splitlines():
+        if re.search(r"(?:target ip|dns|nameserver|resolver|starting nmap|nikto)", ln, re.IGNORECASE):
+            continue
+        for m in re.finditer(r"\b(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b", ln):
+            ip = m.group(1)
+            if ip not in target and ip not in ip_hits:
+                ip_hits.append(ip)
+    if ip_hits or re.search(r"internal ip(?:v4)? address(?:es)?\s+(?:disclosure|found|leaked)", lower):
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="INTERNAL_IP_ADDRESS_DISCLOSURE", issue_category="misconfiguration",
+            title="[Possible] Internal IP Address Disclosure",
+            description=(
+                "One or more strings matching an internal RFC1918 IPv4 address were observed in server responses.\n"
+                "Impact: Possible sensitive information disclosure revealing internal network addressing schemes for lateral reconnaissance."
+            ),
+            severity="LOW", initial_confidence="POTENTIAL",
+            evidence={"internal_ips": ip_hits[:10]},
+            cwe_ids=["CWE-200"],
+            remediation="Strip internal IPv4 addresses from HTTP headers (Location, Content-Location, X-Backend-Server), HTML comments, and error responses.",
+        ))
+
+    # 12. Cookies Not Marked as HttpOnly
+    httponly_hits = [
+        ln.strip() for ln in output.splitlines()
+        if re.search(r"(?:without the httponly|missing httponly|httponly flag[^\n]*not set|cookie[^\n]*no httponly)", ln, re.IGNORECASE)
+    ]
+    if httponly_hits:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="COOKIE_MISSING_HTTPONLY", issue_category="authentication",
+            title="Cookies Not Marked as HttpOnly",
+            description=(
+                "One or more cookies are issued without the HttpOnly attribute, allowing client-side scripts to read them via document.cookie.\n"
+                "Impact: Session cookies can be accessed and exfiltrated by client-side JavaScript during an XSS attack."
+            ),
+            severity="MEDIUM", initial_confidence="CONFIRMED",
+            evidence={"matched_lines": httponly_hits[:5]},
+            cwe_ids=["CWE-1004"],
+            remediation="Set the HttpOnly flag on all session and authentication cookies.",
+        ))
+
+    # 12b. Cookies Not Marked as Secure
+    secure_cookie_hits = [
+        ln.strip() for ln in output.splitlines()
+        if re.search(r"(?:without the secure|missing secure flag|secure flag[^\n]*not set|cookie[^\n]*no secure)", ln, re.IGNORECASE)
+    ]
+    if secure_cookie_hits:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="COOKIE_MISSING_SECURE", issue_category="cryptographic",
+            title="Cookies Not Marked as Secure",
+            description=(
+                "One or more cookies do not have the Secure flag set, allowing browsers to transmit them over unencrypted HTTP channels.\n"
+                "Impact: Session cookies could be intercepted over cleartext HTTP connections."
+            ),
+            severity="MEDIUM", initial_confidence="CONFIRMED",
+            evidence={"matched_lines": secure_cookie_hits[:5]},
+            cwe_ids=["CWE-614"],
+            remediation="Set the Secure flag on all cookies issued by HTTPS applications.",
+        ))
+
+    # 13. Cookies with missing, inconsistent or contradictory properties
+    cookie_prop_hits = [
+        ln.strip() for ln in output.splitlines()
+        if re.search(
+            r"(?:samesite=none[^\n]*(?:without|missing)[^\n]*secure|cookie[^\n]*(?:inconsistent|contradictory|conflicting))",
+            ln, re.IGNORECASE,
+        )
+    ]
+    if cookie_prop_hits:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="COOKIE_INCONSISTENT_PROPERTIES", issue_category="misconfiguration",
+            title="Cookies with Missing, Inconsistent or Contradictory Properties",
+            description=(
+                "One or more cookies have missing (e.g., Secure flag) or contradictory attributes (e.g., SameSite=None without Secure), "
+                "causing browsers to reject, drop, or transmit cookies over unencrypted channels.\n"
+                "Impact: Cookies may not be stored/submitted reliably or may be exposed over plaintext HTTP."
+            ),
+            severity="LOW", initial_confidence="CONFIRMED",
+            evidence={"matched_lines": cookie_prop_hits[:5]},
+            cwe_ids=["CWE-614", "CWE-1275"],
+            remediation="Ensure cookies served over HTTPS include Secure, appropriate SameSite (Lax/Strict, or None with Secure), and consistent Max-Age/Domain/Path attributes.",
+        ))
+
+    # 14. Content Security Policy (CSP) Not Implemented
+    csp_hits = [
+        ln.strip() for ln in output.splitlines()
+        if re.search(r"(?:content-security-policy|\bcsp\b)", ln, re.IGNORECASE)
+        and re.search(r"(?:not set|not present|missing|not implemented|not defined|not offered|absent)", ln, re.IGNORECASE)
+    ]
+    if csp_hits:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="MISSING_CSP_HEADER", issue_category="misconfiguration",
+            title="Content Security Policy (CSP) Not Implemented",
+            description=(
+                "The Content-Security-Policy HTTP response header is missing, leaving the application without browser-enforced "
+                "allowlists for scripts, styles, frames, and external resource origins.\n"
+                "Impact: Weakens defense-in-depth against Cross-Site Scripting (XSS), data injection, and clickjacking via malicious iframes."
+            ),
+            severity="MEDIUM", initial_confidence="CONFIRMED",
+            evidence={"missing_header": "Content-Security-Policy", "matched_lines": csp_hits[:5]},
+            cwe_ids=["CWE-693", "CWE-1021"],
+            remediation="Define and enforce a strict Content-Security-Policy header (e.g., default-src 'self'; script-src 'self'; frame-ancestors 'self').",
+        ))
+
+    # 15. Generic Email Address Disclosure
+    emails_found: list[str] = []
+    for ln in output.splitlines():
+        if re.search(r"(?:^\s*-\s*Nikto|cirt\.net|projectdiscovery|author|maintainer)", ln, re.IGNORECASE):
+            continue
+        for m in re.finditer(r"\b([a-zA-Z0-9._%+-]+@([a-zA-Z0-9.-]+\.[a-zA-Z]{2,}))\b", ln):
+            email, dom = m.group(1), m.group(2).lower()
+            if dom not in _SCANNER_EMAIL_DOMAINS and email not in emails_found:
+                emails_found.append(email)
+    if emails_found:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="EMAIL_ADDRESS_DISCLOSURE", issue_category="misconfiguration",
+            title="Generic Email Address Disclosure",
+            description=(
+                f"One or more email addresses ({len(emails_found)}) were discovered on the target web application or recon output.\n"
+                "Impact: Exposed email addresses can be harvested for spam, phishing campaigns, or credential-stuffing user enumeration."
+            ),
+            severity="LOW", initial_confidence="INFORMATIONAL",
+            evidence={"disclosed_emails": emails_found[:15]},
+            cwe_ids=["CWE-200"],
+            remediation="Replace raw public email addresses with contact forms or obfuscated role aliases where public display is unnecessary.",
+        ))
+
+    # 16. Permissions-Policy header not implemented
+    pp_hits = [
+        ln.strip() for ln in output.splitlines()
+        if re.search(r"(?:permissions-policy|feature-policy)", ln, re.IGNORECASE)
+        and re.search(r"(?:not set|not present|missing|not implemented|not defined|not offered|absent)", ln, re.IGNORECASE)
+    ]
+    if pp_hits:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="MISSING_PERMISSIONS_POLICY_HEADER", issue_category="misconfiguration",
+            title="Permissions-Policy Header Not Implemented",
+            description=(
+                "The Permissions-Policy HTTP response header is missing, so browser features and APIs (camera, microphone, geolocation, payment, etc.) "
+                "are not explicitly restricted.\n"
+                "Impact: Embedded third-party frames or scripts may request privileged browser APIs without explicit origin restrictions."
+            ),
+            severity="LOW", initial_confidence="CONFIRMED",
+            evidence={"missing_header": "Permissions-Policy", "matched_lines": pp_hits[:5]},
+            cwe_ids=["CWE-693"],
+            remediation="Add a Permissions-Policy header disabling unused browser features (e.g., Permissions-Policy: geolocation=(), camera=(), microphone=()).",
+        ))
+
+    # 17. Outdated JavaScript libraries (newer version available, even without known CVE)
+    outdated_js: list[str] = []
+    outdated_checks = [
+        (r"jquery", "jQuery", (3, 7, 1)),
+        (r"bootstrap", "Bootstrap", (5, 3, 3)),
+        (r"lodash", "Lodash", (4, 17, 21)),
+        (r"moment", "Moment.js", (2, 30, 1)),
+        (r"handlebars", "Handlebars", (4, 7, 8)),
+    ]
+    for lib_pat, lib_name, min_cur in outdated_checks:
+        for ver_str in _extract_js_versions(lib_pat):
+            sv = _parse_semver(ver_str)
+            if sv and sv < min_cur:
+                lbl = f"{lib_name} {ver_str}"
+                if lbl not in outdated_js:
+                    outdated_js.append(lbl)
+    if outdated_js or "outdated javascript" in lower:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="OUTDATED_JAVASCRIPT_LIBRARIES", issue_category="supply_chain",
+            title="Outdated JavaScript Libraries",
+            description=(
+                f"One or more outdated client-side JavaScript libraries were identified ({', '.join(outdated_js) or 'see evidence'}). "
+                "A newer upstream release is available; keeping third-party libraries up to date reduces future security and compatibility risks.\n"
+                "Impact: Outdated libraries may accumulate unpatched bugs or newly disclosed client-side vulnerabilities."
+            ),
+            severity="LOW", initial_confidence="CONFIRMED",
+            evidence={"outdated_libraries": outdated_js},
+            cwe_ids=["CWE-1104"],
+            remediation="Upgrade all client-side JavaScript libraries to their latest stable releases.",
+        ))
+
+    # 18. HTTP Strict Transport Security (HSTS) Errors and Warnings
+    hsts_warn_hits = [
+        ln.strip() for ln in output.splitlines()
+        if re.search(r"(?:strict-transport-security|\bhsts\b)", ln, re.IGNORECASE)
+        and re.search(r"(?:max-age\s*=\s*(?:0|\d{1,6}\b)|too short|without includesubdomains|hsts[^\n]*(?:error|warning|weak|short))", ln, re.IGNORECASE)
+    ]
+    if hsts_warn_hits:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="HSTS_WEAK_CONFIGURATION", issue_category="cryptographic",
+            title="HTTP Strict Transport Security (HSTS) Errors and Warnings",
+            description=(
+                "The application's HTTP Strict Transport Security (HSTS) header is present, but its configuration is weaker than recommended "
+                "(e.g., short max-age < 1 year or missing includeSubDomains).\n"
+                "Impact: Weak HSTS policies leave brief windows or subdomains exposed to SSL-stripping man-in-the-middle (MitM) attacks."
+            ),
+            severity="LOW", initial_confidence="CONFIRMED",
+            evidence={"matched_lines": hsts_warn_hits[:5]},
+            cwe_ids=["CWE-319", "CWE-523"],
+            remediation="Configure Strict-Transport-Security with max-age=31536000 (1 year) or greater, includeSubDomains, and preload if applicable.",
+        ))
+
+    # 19. Active Mixed Content over HTTPS
+    mixed_hits = [
+        ln.strip() for ln in output.splitlines()
+        if (
+            re.search(r"active mixed content|mixed content[^\n]*https", ln, re.IGNORECASE)
+            or (
+                target.lower().startswith("https://")
+                and re.search(r"<(?:script|link|iframe|object|embed)[^>]+(?:src|href)\s*=\s*[\"']http://", ln, re.IGNORECASE)
+            )
+        )
+    ]
+    if mixed_hits:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="ACTIVE_MIXED_CONTENT_HTTPS", issue_category="cryptographic",
+            title="Active Mixed Content over HTTPS",
+            description=(
+                "An HTTPS page loads active content (scripts, stylesheets, or frames) over unencrypted cleartext HTTP.\n"
+                "Impact: A man-in-the-middle attacker can intercept and rewrite the HTTP resource to execute malicious JavaScript, "
+                "steal credentials/session cookies, or compromise the entire HTTPS page."
+            ),
+            severity="MEDIUM", initial_confidence="CONFIRMED",
+            evidence={"matched_lines": mixed_hits[:5]},
+            cwe_ids=["CWE-319", "CWE-311"],
+            remediation="Serve all active subresources (scripts, stylesheets, frames) strictly over HTTPS or protocol-relative/same-origin HTTPS URLs.",
+        ))
+
+    # 20. Insecure Frame (External)
+    iframe_hits = [
+        ln.strip() for ln in output.splitlines()
+        if re.search(r"(?:insecure frame|iframe[^\n]*(?:without|missing)[^\n]*sandbox|external iframe[^\n]*insecure)", ln, re.IGNORECASE)
+    ]
+    if iframe_hits:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="INSECURE_EXTERNAL_IFRAME", issue_category="misconfiguration",
+            title="Insecure Frame (External)",
+            description=(
+                "The web page embeds an external resource using an Inline Frame (<iframe>) without restrictive sandbox attributes.\n"
+                "Impact: An untrusted embedded page may manipulate the parent frame, navigate top-level windows, or trick visitors into unwanted actions."
+            ),
+            severity="LOW", initial_confidence="POTENTIAL",
+            evidence={"matched_lines": iframe_hits[:5]},
+            cwe_ids=["CWE-1021", "CWE-829"],
+            remediation="Add a restrictive sandbox attribute (e.g., sandbox=\"allow-scripts\") to external <iframe> elements and avoid combining allow-scripts with allow-same-origin.",
+        ))
+
+    # 21. Insecure transition from HTTPS to HTTP in form post
+    form_http_hits = [
+        ln.strip() for ln in output.splitlines()
+        if (
+            re.search(r"insecure transition from https to http|https to http in form post", ln, re.IGNORECASE)
+            or (
+                target.lower().startswith("https://")
+                and re.search(r"<form[^>]+action\s*=\s*[\"']http://", ln, re.IGNORECASE)
+            )
+        )
+    ]
+    if form_http_hits:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="INSECURE_HTTPS_TO_HTTP_FORM_POST", issue_category="cryptographic",
+            title="Insecure Transition from HTTPS to HTTP in Form Post",
+            description=(
+                "A page served over HTTPS contains an HTML <form> that submits data to an unencrypted http:// action URL.\n"
+                "Impact: Users expect their form submission to be encrypted, but credentials or sensitive inputs are transmitted in cleartext."
+            ),
+            severity="MEDIUM", initial_confidence="CONFIRMED",
+            evidence={"matched_lines": form_http_hits[:5]},
+            cwe_ids=["CWE-319"],
+            remediation="Update all <form action=\"...\"> targets on HTTPS pages to submit exclusively over HTTPS.",
+        ))
+
+    # 22. [Possible] Internal Path Disclosure (*nix)
+    unix_paths: list[str] = []
+    for ln in output.splitlines():
+        if re.search(r"(?:^\s*-\s*Nikto|starting nmap|/app/tmp/jobs|/usr/bin/|/usr/share/)", ln, re.IGNORECASE):
+            continue
+        for m in re.finditer(r"(?<![a-zA-Z0-9:/])(/(?:var/www|home|opt|srv|etc|usr/local|root|var/log|var/html)/[A-Za-z0-9._/-]{2,})", ln):
+            p = m.group(1)
+            if p not in unix_paths:
+                unix_paths.append(p)
+    if unix_paths or re.search(r"internal path disclosure", lower):
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="INTERNAL_UNIX_PATH_DISCLOSURE", issue_category="misconfiguration",
+            title="[Possible] Internal Path Disclosure (*nix)",
+            description=(
+                "One or more fully qualified *nix filesystem paths were observed in application responses or errors.\n"
+                "Impact: Disclosed server directory structures assist attackers in chaining LFI, path traversal, or targeted server attacks."
+            ),
+            severity="LOW", initial_confidence="POTENTIAL",
+            evidence={"disclosed_paths": unix_paths[:10]},
+            cwe_ids=["CWE-200"],
+            remediation="Disable verbose error/debug output in production and scrub absolute filesystem paths from HTTP responses.",
+        ))
+
+    # 23. Missing object-src in CSP Declaration
+    obj_src_hits = [
+        ln.strip() for ln in output.splitlines()
+        if (
+            re.search(r"missing\s+object-src\s+in\s+csp", ln, re.IGNORECASE)
+            or (
+                "content-security-policy:" in ln.lower()
+                and "object-src" not in ln.lower()
+                and "default-src" not in ln.lower()
+            )
+        )
+    ]
+    if obj_src_hits:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="CSP_MISSING_OBJECT_SRC", issue_category="misconfiguration",
+            title="Missing object-src in CSP Declaration",
+            description=(
+                "The Content-Security-Policy header does not define an object-src (or fallback default-src) directive, "
+                "leaving legacy plugin/object embedding unrestricted.\n"
+                "Impact: Weakens CSP protection against malicious <object>/<embed> injection."
+            ),
+            severity="LOW", initial_confidence="CONFIRMED",
+            evidence={"matched_lines": obj_src_hits[:5]},
+            cwe_ids=["CWE-693"],
+            remediation="Add \"object-src 'none';\" (or a strict default-src) to your Content-Security-Policy header.",
+        ))
+
+    # 24. Multiple Content Security Policy (CSP) Implementation Detected
+    csp_header_lines = [
+        ln.strip() for ln in output.splitlines()
+        if re.search(r"^\s*(?:[+<]\s*)?content-security-policy\s*:", ln, re.IGNORECASE)
+    ]
+    multi_csp_explicit = [
+        ln.strip() for ln in output.splitlines()
+        if re.search(r"multiple\s+(?:content\s+security\s+policy|csp)\s+(?:implementation|headers?)", ln, re.IGNORECASE)
+    ]
+    if len(csp_header_lines) > 1 or multi_csp_explicit:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="MULTIPLE_CSP_HEADERS", issue_category="misconfiguration",
+            title="Multiple Content Security Policy (CSP) Implementation Detected",
+            description=(
+                "Multiple Content-Security-Policy headers were detected in HTTP responses, which can cause conflicting or overly restrictive/unexpected browser enforcement.\n"
+                "Impact: Conflicting CSP headers may break legitimate features or leave unintended policy gaps."
+            ),
+            severity="LOW", initial_confidence="CONFIRMED",
+            evidence={"matched_lines": (multi_csp_explicit or csp_header_lines)[:5]},
+            cwe_ids=["CWE-693"],
+            remediation="Consolidate Content-Security-Policy directives into a single authoritative response header.",
+        ))
+
+    # 25. Reverse Proxy Detected
+    rp_hits = [
+        ln.strip() for ln in output.splitlines()
+        if re.search(r"(?:reverse proxy|x-varnish|cf-ray|x-cache\s*:|via\s*:[^\n]*(?:varnish|cloudflare|akamai|fastly|cloudfront|squid|nginx)|awselb|x-forwarded-server)", ln, re.IGNORECASE)
+    ]
+    if rp_hits:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="REVERSE_PROXY_DETECTED", issue_category="informational",
+            title="Reverse Proxy Detected",
+            description=(
+                "The target infrastructure uses a reverse proxy, load balancer, or CDN in front of the origin server.\n"
+                "Impact: Informational architecture finding; verify that origin IPs are not directly exposed and proxy headers (X-Forwarded-*) are sanitized."
+            ),
+            severity="INFO", initial_confidence="INFORMATIONAL",
+            evidence={"matched_lines": rp_hits[:5]},
+            cwe_ids=["CWE-200"],
+            remediation="Ensure origin servers only accept traffic from the reverse proxy/CDN and strip untrusted X-Forwarded-* headers.",
+        ))
+
+    # 26. Subresource Integrity (SRI) Not Implemented
+    sri_hits = [
+        ln.strip() for ln in output.splitlines()
+        if (
+            re.search(r"(?:subresource integrity|sri)[^\n]*(?:not implemented|missing|not set|absent)", ln, re.IGNORECASE)
+            or (
+                re.search(r"<script[^>]+src\s*=\s*[\"']https?://", ln, re.IGNORECASE)
+                and "integrity=" not in ln.lower()
+                and target.split("//")[-1].split("/")[0].lower() not in ln.lower()
+            )
+        )
+    ]
+    if sri_hits:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="MISSING_SUBRESOURCE_INTEGRITY", issue_category="integrity",
+            title="Subresource Integrity (SRI) Not Implemented",
+            description=(
+                "External third-party scripts or stylesheets are loaded without a Subresource Integrity (SRI) cryptographic hash (integrity attribute).\n"
+                "Impact: If an external CDN or third-party host is compromised, an attacker can tamper with the served script and execute malicious code in victim browsers."
+            ),
+            severity="LOW", initial_confidence="CONFIRMED",
+            evidence={"matched_lines": sri_hits[:5]},
+            cwe_ids=["CWE-353", "CWE-829"],
+            remediation="Add sha256/sha384/sha512 integrity=\"...\" and crossorigin=\"anonymous\" attributes to all externally hosted <script> and <link> tags.",
+        ))
+
+    # 27. Cross-site Scripting (XSS) & XSS requiring unencoded quote
+    unencoded_quote_xss_hits = [
+        ln.strip() for ln in output.splitlines()
+        if re.search(r"(?:requiring unencoded quote|unencoded quote[^\n]*xss|onmouseover=|expre/\*\*/ssion)", ln, re.IGNORECASE)
+    ]
+    if unencoded_quote_xss_hits:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="XSS_REQUIRING_UNENCODED_QUOTE", issue_category="injection",
+            title="Cross-site Scripting (Requiring Unencoded Quote)",
+            description=(
+                "User-controlled input is reflected inside an HTML tag attribute without proper encoding, allowing JavaScript event/attribute injection "
+                "when quotes are not encoded by the client.\n"
+                "Impact: Malicious JavaScript can access cookies, local storage, and session tokens, or modify page contents."
+            ),
+            severity="MEDIUM", initial_confidence="CONFIRMED",
+            evidence={"matched_lines": unencoded_quote_xss_hits[:5]},
+            cwe_ids=["CWE-79"],
+            remediation="Apply strict context-aware HTML attribute encoding on all reflected user inputs and enforce a strict Content-Security-Policy.",
+        ))
+
+    if "XSS" not in " ".join(seen_types):
+        reflected_xss_hits = [
+            ln.strip() for ln in output.splitlines()
+            if re.search(r"(?:cross-site scripting|\breflected xss\b|\bdom xss\b)", ln, re.IGNORECASE)
+            and not re.search(r"(?:not vulnerable|no xss|prevent|mitigate|header)", ln, re.IGNORECASE)
+        ]
+        if reflected_xss_hits:
+            _add(ParsedFinding(
+                tool_name=tool_name, tool_execution_id=exec_id,
+                technical_issue_type="REFLECTED_CROSS_SITE_SCRIPTING", issue_category="injection",
+                title="Cross-site Scripting (XSS)",
+                description=(
+                    "The web application reflects unvalidated or unencoded user input within its HTTP response output, enabling client-side script injection.\n"
+                    "Impact: Malicious JavaScript has access to cookies, local storage, and session tokens, enabling account impersonation and DOM tampering."
+                ),
+                severity="HIGH", initial_confidence="CONFIRMED",
+                evidence={"matched_lines": reflected_xss_hits[:5]},
+                cwe_ids=["CWE-79"],
+                remediation="Validate and context-encode all user-controlled input before rendering in HTML/attribute/JS contexts and deploy CSP.",
+            ))
+
+    # 28. HTTP Parameter Pollution (HPP)
+    hpp_hits = [
+        ln.strip() for ln in output.splitlines()
+        if re.search(r"(?:http parameter pollution|\bhpp\b[^\n]*(?:vulnerable|detected|found))", ln, re.IGNORECASE)
+    ]
+    if hpp_hits:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="HTTP_PARAMETER_POLLUTION", issue_category="injection",
+            title="HTTP Parameter Pollution",
+            description=(
+                "The endpoint is potentially vulnerable to HTTP Parameter Pollution (HPP) by injecting encoded query string delimiters into parameters.\n"
+                "Impact: Attackers may override hardcoded HTTP parameters, modify application logic, bypass input validation/WAFs, or abuse server-side parameter precedence."
+            ),
+            severity="MEDIUM", initial_confidence="POTENTIAL",
+            evidence={"matched_lines": hpp_hits[:5]},
+            cwe_ids=["CWE-235"],
+            remediation="URL-encode all outbound/forwarded parameter values, reject duplicate unexpected query keys, and enforce strict server-side parameter parsing.",
+        ))
+
+    # 29. Missing Content-Type Header
+    ct_hits = [
+        ln.strip() for ln in output.splitlines()
+        if re.search(r"content-type", ln, re.IGNORECASE)
+        and re.search(r"(?:not set|not present|missing|absent|without a content-type)", ln, re.IGNORECASE)
+    ]
+    if ct_hits:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="MISSING_CONTENT_TYPE_HEADER", issue_category="misconfiguration",
+            title="Missing Content-Type Header",
+            description=(
+                "One or more HTTP responses omit the Content-Type header, leaving MIME-type interpretation up to browser content sniffing.\n"
+                "Impact: Browsers may misinterpret non-HTML responses as executable HTML/JavaScript, leading to MIME-sniffing XSS."
+            ),
+            severity="LOW", initial_confidence="CONFIRMED",
+            evidence={"missing_header": "Content-Type", "matched_lines": ct_hits[:5]},
+            cwe_ids=["CWE-436", "CWE-16"],
+            remediation="Always emit an explicit Content-Type header with charset (e.g., text/html; charset=utf-8 or application/json) and set X-Content-Type-Options: nosniff.",
+        ))
+
+    # 30. Programming Error Messages
+    prog_err_hits = [
+        ln.strip() for ln in output.splitlines()
+        if re.search(
+            r"(?:programming error message|fatal error:|uncaught exception|traceback \(most recent call last\)|nullreferenceexception|ora-\d{5}|syntaxerror:|parse error:.*on line \d+)",
+            ln, re.IGNORECASE,
+        )
+    ]
+    if prog_err_hits:
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="PROGRAMMING_ERROR_MESSAGES", issue_category="exceptional_conditions",
+            title="Programming Error Messages",
+            description=(
+                "Application error or warning messages were observed in responses, potentially exposing internal file paths, stack frames, or unhandled exception details.\n"
+                "Impact: Error messages disclose internal implementation details that attackers can use to escalate attacks."
+            ),
+            severity="LOW", initial_confidence="POTENTIAL",
+            requires_manual_review=True,
+            evidence={"matched_lines": prog_err_hits[:5]},
+            cwe_ids=["CWE-209"],
+            remediation="Disable verbose error reporting in production, return generic error pages to clients, and log full diagnostics server-side only.",
+        ))
+
+    # 31-35. CSP Policy Quality & Directive Misconfigurations (inspected from CSP headers or tool messages)
+    csp_directive_lines = [
+        ln.strip() for ln in output.splitlines()
+        if "content-security-policy:" in ln.lower() or "csp" in ln.lower()
+    ]
+    if any(re.search(r"(?:'unsafe-inline'|'unsafe-eval'|unsafe\s+(?:content\s+security\s+policy|csp)\s+directive)", ln, re.IGNORECASE) for ln in csp_directive_lines):
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="CSP_UNSAFE_DIRECTIVE", issue_category="misconfiguration",
+            title="An Unsafe Content Security Policy (CSP) Directive in Use",
+            description=(
+                "The Content-Security-Policy header uses unsafe directives such as 'unsafe-inline' or 'unsafe-eval', "
+                "significantly weakening XSS mitigation.\n"
+                "Impact: Inline scripts or eval()-based payloads may still execute despite CSP being enabled."
+            ),
+            severity="MEDIUM", initial_confidence="CONFIRMED",
+            evidence={"matched_lines": [ln for ln in csp_directive_lines if "unsafe" in ln.lower()][:5]},
+            cwe_ids=["CWE-693"],
+            remediation="Remove 'unsafe-inline' and 'unsafe-eval' from CSP directives and use cryptographic nonces or SHA-256 hashes instead.",
+        ))
+
+    if any(re.search(r"(?:\bdata:|data:\s+used in a content security policy)", ln, re.IGNORECASE) for ln in csp_directive_lines):
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="CSP_DATA_URI_USED", issue_category="misconfiguration",
+            title="data: Used in a Content Security Policy (CSP) Directive",
+            description=(
+                "The Content-Security-Policy allows data: URIs in a directive, which can enable inline script/payload execution depending on the directive.\n"
+                "Impact: Allowing data: in script-src or default-src permits attackers to load base64/inline payloads."
+            ),
+            severity="LOW", initial_confidence="CONFIRMED",
+            evidence={"matched_lines": [ln for ln in csp_directive_lines if "data:" in ln.lower()][:5]},
+            cwe_ids=["CWE-693"],
+            remediation="Remove data: from script-src/object-src/default-src CSP directives; restrict data: strictly to img-src/font-src only if required.",
+        ))
+
+    if any(re.search(r"(?:\bdefault-src\b|default-src\s+used in content security policy)", ln, re.IGNORECASE) and "not set" not in ln.lower() and "missing" not in ln.lower() for ln in csp_directive_lines):
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="CSP_DEFAULT_SRC_USED", issue_category="misconfiguration",
+            title="default-src Used in Content Security Policy (CSP)",
+            description=(
+                "The Content-Security-Policy relies on default-src fallback rules; review explicit directives (script-src, object-src, base-uri, frame-ancestors) "
+                "to ensure unintended origins or schemes are not inherited.\n"
+                "Impact: Overly broad default-src values propagate to all unspecified fetch directives."
+            ),
+            severity="INFO", initial_confidence="INFORMATIONAL",
+            evidence={"matched_lines": [ln for ln in csp_directive_lines if "default-src" in ln.lower()][:5]},
+            cwe_ids=["CWE-693"],
+            remediation="Set default-src 'none' (or 'self') and explicitly declare minimal allowlists for script-src, style-src, img-src, connect-src, and object-src.",
+        ))
+
+    if any(re.search(r"(?:http://|ws://|insecure protocol detected in content security policy)", ln, re.IGNORECASE) for ln in csp_directive_lines):
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="CSP_INSECURE_PROTOCOL", issue_category="cryptographic",
+            title="Insecure Protocol Detected in Content Security Policy (CSP)",
+            description=(
+                "The Content-Security-Policy explicitly permits unencrypted http:// or ws:// schemes.\n"
+                "Impact: Allows active or passive content to be fetched over cleartext HTTP, enabling MitM tampering."
+            ),
+            severity="LOW", initial_confidence="CONFIRMED",
+            evidence={"matched_lines": [ln for ln in csp_directive_lines if re.search(r"http://|ws://|insecure protocol", ln, re.I)][:5]},
+            cwe_ids=["CWE-319", "CWE-693"],
+            remediation="Replace all http:// and ws:// CSP source expressions with https:// and wss://.",
+        ))
+
+    if any(re.search(r"(?:\s(?:https?|wss?|data|blob|mediastream|filesystem):(?:\s|;|$)|scheme uri detected in content security policy)", ln, re.IGNORECASE) for ln in csp_directive_lines):
+        _add(ParsedFinding(
+            tool_name=tool_name, tool_execution_id=exec_id,
+            technical_issue_type="CSP_SCHEME_URI_DETECTED", issue_category="misconfiguration",
+            title="Scheme URI Detected in Content Security Policy (CSP) Directive",
+            description=(
+                "A bare scheme URI (e.g., https:, data:, blob:) is used in a Content-Security-Policy directive instead of specific hostnames.\n"
+                "Impact: Bare scheme sources allow resources from any host/origin matching that scheme, widening CSP bypass surfaces."
+            ),
+            severity="LOW", initial_confidence="CONFIRMED",
+            evidence={"matched_lines": [ln for ln in csp_directive_lines if re.search(r"(?:https?|wss?|data|blob|mediastream|filesystem):|scheme uri", ln, re.I)][:5]},
+            cwe_ids=["CWE-693"],
+            remediation="Replace wildcard scheme sources (such as https:) with explicit, trusted hostnames.",
+        ))
+
+    return extra
+
+
 _EXTRA_PARSERS = {
     "amass": parse_amass,
     "subfinder": parse_subfinder,
     "assetfinder": parse_subfinder,
     "wapiti": parse_wapiti,
     "sslyze": parse_sslyze,
+    "sslscan": parse_sslscan,
+    "theharvester": parse_theharvester,
     "ssrfmap": parse_ssrfmap,
     "kiterunner": parse_kiterunner,
     "inql": parse_inql,
@@ -1576,46 +2722,49 @@ def parse_tool_output(
         return []
 
     t = tool_name.lower()
+    results: list[ParsedFinding] = []
     try:
         if t in _EXTRA_PARSERS:
-            return _EXTRA_PARSERS[t](stdout, target, tool_execution_id)
-        if t == "nuclei":
-            return parse_nuclei(stdout, target, tool_execution_id)
-        if t == "nmap":
-            return parse_nmap(stdout, target, tool_execution_id)
-        if t == "nikto":
-            return parse_nikto(stdout, target, tool_execution_id)
-        if t == "sqlmap":
-            return parse_sqlmap(stdout, target, tool_execution_id)
-        if t == "dalfox":
-            return parse_dalfox(stdout, target, tool_execution_id)
-        if t == "commix":
-            return parse_commix(stdout, target, tool_execution_id)
-        if t == "testssl.sh":
-            return parse_testssl(stdout, target, tool_execution_id)
-        if t == "whatweb":
-            return parse_whatweb(stdout, target, tool_execution_id)
-        if t == "httpx":
-            return parse_httpx(stdout, target, tool_execution_id)
-        if t in ("gobuster", "feroxbuster", "dirsearch", "ffuf"):
-            return parse_content_discovery(stdout, target, tool_execution_id, t)
-        if t == "wafw00f":
-            return parse_wafw00f(stdout, target, tool_execution_id)
-        if t == "wpscan":
-            return parse_wpscan(stdout, target, tool_execution_id)
-        if t == "trufflehog":
-            return parse_trufflehog(stdout, target, tool_execution_id)
-        if t == "trivy":
-            return parse_trivy(stdout, target, tool_execution_id)
-        if t == "searchsploit":
-            return parse_searchsploit(stdout, target, tool_execution_id)
-        if t == "arjun":
-            return parse_arjun(stdout, target, tool_execution_id)
-        if t == "xsrfprobe":
-            return parse_xsrfprobe(stdout, target, tool_execution_id)
-        if t in ("smbmap", "crackmapexec", "enum4linux-ng"):
-            return parse_smb_tools(stdout, target, tool_execution_id, t)
+            results = _EXTRA_PARSERS[t](stdout, target, tool_execution_id)
+        elif t == "nuclei":
+            results = parse_nuclei(stdout, target, tool_execution_id)
+        elif t == "nmap":
+            results = parse_nmap(stdout, target, tool_execution_id)
+        elif t == "nikto":
+            results = parse_nikto(stdout, target, tool_execution_id)
+        elif t == "sqlmap":
+            results = parse_sqlmap(stdout, target, tool_execution_id)
+        elif t == "dalfox":
+            results = parse_dalfox(stdout, target, tool_execution_id)
+        elif t == "commix":
+            results = parse_commix(stdout, target, tool_execution_id)
+        elif t == "testssl.sh":
+            results = parse_testssl(stdout, target, tool_execution_id)
+        elif t == "whatweb":
+            results = parse_whatweb(stdout, target, tool_execution_id)
+        elif t == "httpx":
+            results = parse_httpx(stdout, target, tool_execution_id)
+        elif t in ("gobuster", "feroxbuster", "dirsearch", "ffuf"):
+            results = parse_content_discovery(stdout, target, tool_execution_id, t)
+        elif t == "wafw00f":
+            results = parse_wafw00f(stdout, target, tool_execution_id)
+        elif t == "wpscan":
+            results = parse_wpscan(stdout, target, tool_execution_id)
+        elif t == "trufflehog":
+            results = parse_trufflehog(stdout, target, tool_execution_id)
+        elif t == "trivy":
+            results = parse_trivy(stdout, target, tool_execution_id)
+        elif t == "searchsploit":
+            results = parse_searchsploit(stdout, target, tool_execution_id)
+        elif t == "arjun":
+            results = parse_arjun(stdout, target, tool_execution_id)
+        elif t == "xsrfprobe":
+            results = parse_xsrfprobe(stdout, target, tool_execution_id)
+        elif t in ("smbmap", "crackmapexec", "enum4linux-ng"):
+            results = parse_smb_tools(stdout, target, tool_execution_id, t)
+
+        results.extend(_extract_web_and_tls_details(tool_name, stdout, target, tool_execution_id, results))
     except Exception as exc:
         logger.warning("[V2] Parser error for '%s': %s", tool_name, exc)
 
-    return []
+    return results

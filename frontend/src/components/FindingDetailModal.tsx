@@ -157,7 +157,7 @@ function getFindingGuidance(finding: Finding, ev: Record<string, any>) {
   const key = (finding.technical_issue_type || '').toUpperCase();
   const titleLower = (finding.title || '').toLowerCase();
 
-  if (key.includes('TLS') || key.includes('CRYPTO') || titleLower.includes('tls/ssl')) {
+  if (key.includes('TLS') || key.includes('CRYPTO') || key.includes('MIXED_CONTENT') || key.includes('FORM_POST') || titleLower.includes('tls/ssl')) {
     return {
       remediation:
         '1. Disable legacy SSL/TLS protocols (SSLv2, SSLv3, TLS 1.0, TLS 1.1) and enforce TLS 1.2 / TLS 1.3 only.\n' +
@@ -235,6 +235,55 @@ function getFindingGuidance(finding: Finding, ev: Record<string, any>) {
         '2. Surface Triage: Attacker probes discovered hosts for unpatched staging apps, exposed dev portals, or unclaimed SaaS CNAMEs.',
         '3. Takeover / Foothold: Claiming a dangling CNAME or exploiting an unhardened subdomain under the trusted parent domain.',
         '4. Trust & Cookie Abuse: Malicious content on the compromised subdomain steals parent-domain scoped cookies or tricks partners.',
+      ],
+    };
+  }
+
+  if (key.includes('JQUERY') || key.includes('JAVASCRIPT') || key.includes('BOOTSTRAP') || key.includes('PRETTYPHOTO') || key.includes('LODASH')) {
+    return {
+      remediation:
+        '1. Upgrade jQuery to 3.5.0+ (and other outdated client-side JS libraries to their latest patched releases).\n' +
+        '2. Sanitize any untrusted HTML before passing to DOM manipulation APIs (.html(), .append()) using DOMPurify.\n' +
+        '3. Enforce Subresource Integrity (SRI) hashes and a strict Content-Security-Policy (CSP).',
+      consequences:
+        'Vulnerable client-side JavaScript libraries expose end-users and administrators to DOM-based Cross-Site Scripting (XSS) and Prototype Pollution, enabling session hijacking and unauthorized UI actions.',
+      supplyChainSteps: [
+        '1. Client-Side Fingerprinting: Attacker inspects loaded script tags and library version banners.',
+        '2. Gadget / CVE Selection: Attacker selects known XSS (<option> DOM injection) or Object.prototype pollution gadgets for that library version.',
+        '3. Session & Token Theft: Malicious script executes in authenticated user/admin browsers to exfiltrate tokens or trigger API calls.',
+        '4. Downstream Pivot: Hijacked admin sessions compromise connected SaaS integrations, webhooks, or CI/CD portals.',
+      ],
+    };
+  }
+
+  if (key.includes('COOKIE') || key.includes('CSP') || key.includes('HSTS') || key.includes('PERMISSIONS_POLICY') || key.includes('HOST_HEADER') || key.includes('IFRAME') || key.includes('SUBRESOURCE_INTEGRITY') || key.includes('CONTENT_TYPE')) {
+    return {
+      remediation:
+        '1. Enforce Strict-Transport-Security (HSTS), Content-Security-Policy (CSP), and Permissions-Policy headers on all responses.\n' +
+        '2. Mark all session cookies with HttpOnly, Secure, and SameSite=Lax/Strict, and validate the HTTP Host header against a strict allowlist.',
+      consequences:
+        'Missing browser security headers, insecure cookie flags, or unvalidated Host headers weaken client-side defenses against XSS, clickjacking, SSL-stripping MitM, session hijacking, and web cache poisoning.',
+      supplyChainSteps: [
+        '1. Header & Cookie Audit: Attacker inspects HTTP response headers and Set-Cookie attributes.',
+        '2. Defense Gap Exploitation: Attacker chains missing CSP/HttpOnly with XSS, missing HSTS with MitM downgrade, or Host header reflection with cache/reset poisoning.',
+        '3. Session / Token Compromise: Attacker captures session cookies or hijacks password-reset links.',
+        '4. Downstream Abuse: Compromised user/admin accounts are used to access downstream APIs and partner workflows.',
+      ],
+    };
+  }
+
+  if (key.includes('INTERNAL_IP') || key.includes('EMAIL_ADDRESS_DISCLOSURE') || key.includes('INTERNAL_UNIX_PATH') || key.includes('REVERSE_PROXY') || key.includes('PROGRAMMING_ERROR')) {
+    return {
+      remediation:
+        '1. Strip internal RFC1918 IP addresses from HTTP response headers, redirects, and error pages.\n' +
+        '2. Replace exposed employee/admin email addresses with contact forms or role aliases where public display is unnecessary.',
+      consequences:
+        'Disclosed internal IP addresses aid network mapping and SSRF targeting, while harvested email addresses enable targeted phishing, spam, and credential-stuffing attacks.',
+      supplyChainSteps: [
+        '1. Passive Harvesting: Attacker extracts internal IPv4 addresses and corporate emails from HTTP responses and public pages.',
+        '2. Target Profiling: Internal IP ranges guide SSRF/pivot attempts; email formats reveal employee naming conventions.',
+        '3. Social Engineering / Credential Stuffing: Harvested emails are targeted with spear-phishing or leaked password databases.',
+        '4. Lateral & Vendor Pivot: Compromised employee accounts expose internal portals and third-party vendor dashboards.',
       ],
     };
   }

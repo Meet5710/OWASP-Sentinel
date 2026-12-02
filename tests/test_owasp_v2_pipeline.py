@@ -873,3 +873,164 @@ def test_testssl_clean_title_cves_remediation_and_unique_owasp_justifications():
     )
     justs = [em.justification for em in cls.edition_mappings]
     assert len(justs) >= 5 and len(set(justs)) == len(justs)
+
+
+def test_granular_16_web_tls_js_cookie_disclosure_extractors():
+    """Verify all 16 requested parameter extractors fire on genuine tool output and avoid false positives on clean output."""
+    testssl_out = (
+        " TLS 1      offered (deprecated)\n"
+        " TLS 1.2    offered (OK)\n"
+        " SWEET32 (CVE-2016-2183)                   VULNERABLE (NOT ok)\n"
+        " Weak ciphers: TLS_RSA_WITH_RC4_128_SHA    offered\n"
+        " Certificate Validity (UTC)                expires in 12 days\n"
+        " Strict Transport Security (HSTS)          not offered\n"
+    )
+    tls_findings = parse_tool_output("testssl.sh", testssl_out, "https://example.org", "exec-tls-16")
+    tls_types = {f.technical_issue_type for f in tls_findings}
+    assert {
+        "INSECURE_TLS_1_0",
+        "TLS_SWEET32_ATTACK",
+        "TLS_WEAK_CIPHER_SUITES",
+        "SSL_CERTIFICATE_EXPIRING_SOON",
+        "MISSING_HSTS_HEADER",
+    }.issubset(tls_types)
+
+    nikto_out = (
+        "- Nikto v2.5.0 (sullo@cirt.net)\n"
+        "+ Target IP: 93.184.216.34\n"
+        "+ The anti-clickjacking X-Frame-Options header is not present.\n"
+        "+ Strict-Transport-Security HTTP header is not set.\n"
+        "+ Content-Security-Policy header is not set.\n"
+        "+ Permissions-Policy header is not set.\n"
+        "+ Cookie sessionid created without the httponly flag.\n"
+        "+ Cookie sessionid created without the secure flag.\n"
+        "+ OSVDB-3092: /debug: Internal IP 10.24.18.9 leaked in X-Backend-Server header.\n"
+        "+ Host header attack: X-Forwarded-Host reflected in password reset redirect.\n"
+        "+ Contact email found on /about: support@example.org\n"
+    )
+    nikto_findings = parse_tool_output("nikto", nikto_out, "https://example.org", "exec-nikto-16")
+    nikto_types = {f.technical_issue_type for f in nikto_findings}
+    assert {
+        "MISSING_SECURITY_HEADERS",
+        "MISSING_HSTS_HEADER",
+        "MISSING_CSP_HEADER",
+        "MISSING_PERMISSIONS_POLICY_HEADER",
+        "COOKIE_MISSING_HTTPONLY",
+        "COOKIE_MISSING_SECURE",
+        "INTERNAL_IP_ADDRESS_DISCLOSURE",
+        "HOST_HEADER_INJECTION",
+        "EMAIL_ADDRESS_DISCLOSURE",
+    }.issubset(nikto_types)
+    email_f = next(f for f in nikto_findings if f.technical_issue_type == "EMAIL_ADDRESS_DISCLOSURE")
+    assert "support@example.org" in email_f.evidence["disclosed_emails"]
+    assert "sullo@cirt.net" not in email_f.evidence["disclosed_emails"]
+
+    whatweb_out = '{"target":"https://example.org","plugins":{"jQuery":{"version":["3.3.1"]},"Bootstrap":{"version":["4.1.3"]}}}\n'
+    ww_findings = parse_tool_output("whatweb", whatweb_out, "https://example.org", "exec-ww-16")
+    ww_types = {f.technical_issue_type for f in ww_findings}
+    assert {
+        "JQUERY_XSS_OPTION_INJECTION",
+        "JQUERY_XSS_OPTIONS_MANIPULATION",
+        "JQUERY_PROTOTYPE_POLLUTION",
+        "VULNERABLE_JAVASCRIPT_LIBRARIES",
+    }.issubset(ww_types)
+
+    # Negative check: clean TLS 1.2 + jQuery 3.6.0 + no missing headers should produce zero false positives
+    clean_testssl = (
+        " TLS 1      not offered\n"
+        " TLS 1.2    offered (OK)\n"
+        " SWEET32    not vulnerable (OK)\n"
+        " RC4        not offered (OK)\n"
+    )
+    assert parse_tool_output("testssl.sh", clean_testssl, "https://example.org", "exec-clean-1") == []
+
+    clean_ww = '{"target":"https://example.org","plugins":{"jQuery":{"version":["3.7.1"]}}}\n'
+    clean_ww_types = {f.technical_issue_type for f in parse_tool_output("whatweb", clean_ww, "https://example.org", "exec-clean-2")}
+    assert clean_ww_types == {"WEB_TECHNOLOGY_FINGERPRINT"}
+
+
+def test_batch2_bootstrap_prettyphoto_tls11_mixed_sri_csp_proxy_extractors():
+    """Verify Batch 2 extractors fire on genuine output and stay quiet on clean output."""
+    testssl_out = (
+        " TLS 1.1    offered (deprecated)\n"
+        " TLS 1.2    offered (OK)\n"
+        " Strict-Transport-Security: max-age=3600 (too short)\n"
+    )
+    tls_types = {f.technical_issue_type for f in parse_tool_output("testssl.sh", testssl_out, "https://example.org", "exec-b2-tls")}
+    assert {"INSECURE_TLS_1_1", "HSTS_WEAK_CONFIGURATION"}.issubset(tls_types)
+
+    whatweb_out = (
+        '{"target":"https://example.org","plugins":{'
+        '"Bootstrap":{"version":["3.3.7"]},'
+        '"jQuery":{"version":["2.2.4"]},'
+        '"prettyPhoto":{"version":["3.1.5"]}'
+        '}}\n'
+    )
+    ww_types = {f.technical_issue_type for f in parse_tool_output("whatweb", whatweb_out, "https://example.org", "exec-b2-ww")}
+    assert {
+        "BOOTSTRAP_XSS_VULNERABILITY",
+        "JQUERY_XSS_CROSS_DOMAIN_AJAX",
+        "JQUERY_PRETTYPHOTO_XSS",
+        "OUTDATED_JAVASCRIPT_LIBRARIES",
+    }.issubset(ww_types)
+
+    nikto_out = (
+        "+ Active mixed content over HTTPS: <script src=\"http://cdn.example.net/app.js\"></script>\n"
+        "+ Insecure frame (external): iframe without sandbox attribute\n"
+        "+ Insecure transition from HTTPS to HTTP in form post: <form action=\"http://example.org/login\">\n"
+        "+ Internal path disclosure: /var/www/html/app/config.php\n"
+        "+ Content-Security-Policy: script-src 'self'\n"
+        "+ Content-Security-Policy: img-src *\n"
+        "+ CF-RAY: 8a1b2c3d4e5f-BOM (Reverse Proxy)\n"
+        "+ External script loaded without Subresource Integrity (SRI): <script src=\"https://cdn.jsdelivr.net/npm/app.js\"></script>\n"
+    )
+    nikto_types = {f.technical_issue_type for f in parse_tool_output("nikto", nikto_out, "https://example.org", "exec-b2-nikto")}
+    assert {
+        "ACTIVE_MIXED_CONTENT_HTTPS",
+        "INSECURE_EXTERNAL_IFRAME",
+        "INSECURE_HTTPS_TO_HTTP_FORM_POST",
+        "INTERNAL_UNIX_PATH_DISCLOSURE",
+        "CSP_MISSING_OBJECT_SRC",
+        "MULTIPLE_CSP_HEADERS",
+        "REVERSE_PROXY_DETECTED",
+        "MISSING_SUBRESOURCE_INTEGRITY",
+    }.issubset(nikto_types)
+
+
+def test_batch3_lodash_xss_hpp_cookie_secure_error_csp_directives():
+    """Verify Batch 3 extractors (Lodash CVEs, XSS variants, HPP, Secure cookie, Content-Type, errors, CSP quality)."""
+    whatweb_out = '{"target":"https://example.org","plugins":{"Lodash":{"version":["4.17.4"]}}}\n'
+    ww_types = {f.technical_issue_type for f in parse_tool_output("whatweb", whatweb_out, "https://example.org", "exec-b3-ww")}
+    assert {
+        "LODASH_COMMAND_INJECTION_TEMPLATE",
+        "LODASH_REDOS_TRIM",
+        "LODASH_PROTOTYPE_POLLUTION_ZIPOBJECTDEEP",
+        "LODASH_PROTOTYPE_POLLUTION_DEFAULTSDEEP",
+        "LODASH_REDOS_DATE_HANDLER",
+        "LODASH_PROTOTYPE_POLLUTION_MERGE",
+        "LODASH_MAID_PROTOTYPE_POLLUTION",
+    }.issubset(ww_types)
+
+    nikto_out = (
+        "+ Cross-site Scripting (requiring unencoded quote): URL encoded GET input cd was set to MwAxADcA\"onmouseover=uBuX(96602)\"\n"
+        "+ HTTP Parameter Pollution: query parameter override detected\n"
+        "+ Cookie sessionid created without the secure flag.\n"
+        "+ Cookie prefs has SameSite=None without Secure flag.\n"
+        "+ Content-Type header is not set on /api/raw.\n"
+        "+ Fatal error: Uncaught Exception in /var/www/app/index.php on line 42\n"
+        "+ Content-Security-Policy: default-src 'self' http://cdn.example.com https: data: 'unsafe-inline'\n"
+    )
+    nikto_types = {f.technical_issue_type for f in parse_tool_output("nikto", nikto_out, "https://example.org", "exec-b3-nikto")}
+    assert {
+        "XSS_REQUIRING_UNENCODED_QUOTE",
+        "HTTP_PARAMETER_POLLUTION",
+        "COOKIE_MISSING_SECURE",
+        "COOKIE_INCONSISTENT_PROPERTIES",
+        "MISSING_CONTENT_TYPE_HEADER",
+        "PROGRAMMING_ERROR_MESSAGES",
+        "CSP_UNSAFE_DIRECTIVE",
+        "CSP_DATA_URI_USED",
+        "CSP_DEFAULT_SRC_USED",
+        "CSP_INSECURE_PROTOCOL",
+        "CSP_SCHEME_URI_DETECTED",
+    }.issubset(nikto_types)
