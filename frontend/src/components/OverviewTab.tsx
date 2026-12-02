@@ -158,7 +158,9 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
   const totalScans = scans.length;
   const totalAssets = assets.length;
   const activeFindings = useMemo(() => {
-    return findings.filter((f) => f.validation_status === 'CONFIRMED' || f.validation_status === 'POTENTIAL');
+    return findings.filter(
+      (f) => f.validation_status !== 'FALSE_POSITIVE' && f.validation_status !== 'MITIGATED'
+    );
   }, [findings]);
 
   // Exact severity counts
@@ -646,28 +648,28 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
             </div>
 
             {/* Quick Metrics & Posture Coverage Badges */}
-            <div className="flex items-center justify-between text-xs py-2 px-3 rounded-xl bg-slate-950/40 border border-white/[0.06] mb-4 flex-wrap gap-2">
+            <div className="flex items-center justify-between text-xs py-2.5 px-3.5 rounded-xl bg-slate-100/90 dark:bg-slate-900/60 border border-slate-200/80 dark:border-white/[0.08] mb-4 flex-wrap gap-2">
               <div className="flex items-center space-x-4">
-                <span className="flex items-center space-x-1.5 text-amber-300 font-medium">
-                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+                <span className="flex items-center space-x-1.5 text-amber-700 dark:text-amber-300 font-medium">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
                   <span>
-                    <strong className="text-white">{flaggedCategoriesCount}</strong> of 10 Categories Flagged
+                    <strong className="text-slate-900 dark:text-white">{flaggedCategoriesCount}</strong> of 10 Categories Flagged
                   </span>
                 </span>
-                <span className="flex items-center space-x-1.5 text-emerald-400 font-medium">
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                <span className="flex items-center space-x-1.5 text-emerald-700 dark:text-emerald-400 font-medium">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                   <span>
-                    <strong className="text-white">{cleanCategoriesCount}</strong> Passing / Clean
+                    <strong className="text-slate-900 dark:text-white">{cleanCategoriesCount}</strong> Passing / Clean
                   </span>
                 </span>
               </div>
 
-              <div className="flex items-center space-x-2 text-[11px] text-slate-400">
+              <div className="flex items-center space-x-2 text-[11px]">
                 <button
                   onClick={() => setFilterMode((prev) => (prev === 'all' ? 'flagged' : 'all'))}
-                  className="flex items-center space-x-1 px-2 py-0.5 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 transition cursor-pointer border border-white/10"
+                  className="flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 dark:bg-white/5 dark:hover:bg-white/10 dark:text-slate-300 dark:border-white/10 shadow-xs transition cursor-pointer font-medium"
                 >
-                  <Filter className="w-3 h-3 text-cyan-400" />
+                  <Filter className="w-3 h-3 text-cyan-600 dark:text-cyan-400" />
                   <span>{filterMode === 'all' ? 'Showing All 10' : 'Flagged Only'}</span>
                 </button>
               </div>
@@ -683,25 +685,29 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
                   margin={{ top: 15, right: 10, left: -20, bottom: 25 }}
                 >
                   <defs>
+                    <linearGradient id="orangeBarGradient" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="#fb923c" stopOpacity={0.95} />
+                      <stop offset="100%" stopColor="#ea580c" stopOpacity={0.75} />
+                    </linearGradient>
                     <linearGradient id="amberBarGradient" x1="0" y1="0" x2="0" y2="1">
                       <stop offset="0%" stopColor="#fbbf24" stopOpacity={0.95} />
-                      <stop offset="100%" stopColor="#d97706" stopOpacity={0.7} />
+                      <stop offset="100%" stopColor="#d97706" stopOpacity={0.75} />
                     </linearGradient>
                     <linearGradient id="cyanBarGradient" x1="0" y1="0" x2="0" y2="1">
                       <stop offset="0%" stopColor="#38bdf8" stopOpacity={0.95} />
-                      <stop offset="100%" stopColor="#0284c7" stopOpacity={0.7} />
+                      <stop offset="100%" stopColor="#0284c7" stopOpacity={0.75} />
                     </linearGradient>
                     <linearGradient id="indigoBarGradient" x1="0" y1="0" x2="0" y2="1">
                       <stop offset="0%" stopColor="#818cf8" stopOpacity={0.95} />
-                      <stop offset="100%" stopColor="#4f46e5" stopOpacity={0.7} />
+                      <stop offset="100%" stopColor="#4f46e5" stopOpacity={0.75} />
                     </linearGradient>
                     <linearGradient id="roseBarGradient" x1="0" y1="0" x2="0" y2="1">
                       <stop offset="0%" stopColor="#fb7185" stopOpacity={0.95} />
-                      <stop offset="100%" stopColor="#e11d48" stopOpacity={0.7} />
+                      <stop offset="100%" stopColor="#e11d48" stopOpacity={0.75} />
                     </linearGradient>
                     <linearGradient id="cleanBarGradient" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#34d399" stopOpacity={0.4} />
-                      <stop offset="100%" stopColor="#059669" stopOpacity={0.2} />
+                      <stop offset="0%" stopColor="#34d399" stopOpacity={0.55} />
+                      <stop offset="100%" stopColor="#059669" stopOpacity={0.25} />
                     </linearGradient>
                   </defs>
 
@@ -719,14 +725,14 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
                             x={0}
                             y={12}
                             textAnchor="middle"
-                            fill={hasIssues ? '#f1f5f9' : '#64748b'}
+                            fill={hasIssues ? '#0284c7' : '#64748b'}
                             fontSize={11}
-                            fontWeight={hasIssues ? 600 : 400}
+                            fontWeight={hasIssues ? 700 : 500}
                           >
                             {payload.value}
                           </text>
                           {hasIssues ? (
-                            <circle cx={0} cy={22} r={2.5} fill="#38bdf8" />
+                            <circle cx={0} cy={22} r={2.5} fill="#0284c7" />
                           ) : (
                             <circle cx={0} cy={22} r={2} fill="#10b981" opacity={0.6} />
                           )}
@@ -736,17 +742,17 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
                   />
                   <YAxis stroke="#64748b" fontSize={11} allowDecimals={false} />
                   <Tooltip
-                    cursor={{ fill: 'rgba(255, 255, 255, 0.04)' }}
+                    cursor={{ fill: 'rgba(99, 102, 241, 0.08)' }}
                     content={({ active, payload }) => {
                       if (active && payload && payload.length) {
                         const data = payload[0].payload;
                         return (
-                          <div className="liquid-glass-card rounded-2xl p-4 border border-white/20 shadow-2xl text-xs space-y-2.5 backdrop-blur-2xl max-w-sm z-50">
-                            <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2">
-                              <span className="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-indigo-500/25 text-indigo-300 border border-indigo-500/30">
+                          <div className="bg-white/95 dark:bg-slate-900/95 rounded-2xl p-4 border border-slate-200 dark:border-white/20 shadow-2xl text-xs space-y-2.5 backdrop-blur-2xl max-w-sm z-50">
+                            <div className="flex items-center justify-between gap-2 border-b border-slate-200 dark:border-white/10 pb-2">
+                              <span className="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-indigo-100 dark:bg-indigo-500/25 text-indigo-800 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-500/30">
                                 {data.categoryCode}
                               </span>
-                              <span className="text-[10px] text-slate-400 font-sans">
+                              <span className="text-[10px] text-slate-500 dark:text-slate-400 font-sans">
                                 OWASP {selectedEdition} Edition
                               </span>
                             </div>
@@ -762,16 +768,16 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
                               <span className="text-slate-700 dark:text-slate-300">Total Findings:</span>
                               <span className="font-mono font-extrabold text-slate-900 dark:text-white text-sm">
                                 {data.findings}{' '}
-                                <span className="text-[10px] font-normal text-cyan-300 font-sans">
+                                <span className="text-[10px] font-normal text-cyan-700 dark:text-cyan-300 font-sans">
                                   ({data.percentage}% of active)
                                 </span>
                               </span>
                             </div>
 
                             {data.targetsCount > 0 && (
-                              <div className="flex items-center justify-between text-[11px] text-slate-400">
+                              <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
                                 <span>Affected Targets:</span>
-                                <span className="font-mono text-slate-200">
+                                <span className="font-mono text-slate-800 dark:text-slate-200 font-semibold">
                                   {data.targetsCount} target{data.targetsCount > 1 ? 's' : ''}
                                 </span>
                               </div>
