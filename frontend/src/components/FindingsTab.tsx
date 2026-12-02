@@ -817,10 +817,9 @@ export const FindingsTab: React.FC<FindingsTabProps> = ({
 
                       {/* OWASP Category Mappings */}
                       <td className="py-3 px-2.5 sm:px-3">
-                        <div className="flex flex-wrap gap-1 max-w-[125px]">
+                        <div className="flex flex-wrap gap-1 min-w-[150px] max-w-[240px]">
                           {[...(finding.category_mappings || [])]
-                            .sort((a, b) => (b.edition_identifier === '2025' ? 1 : 0) - (a.edition_identifier === '2025' ? 1 : 0))
-                            .slice(0, 2)
+                            .sort((a, b) => Number(b.edition_identifier || 0) - Number(a.edition_identifier || 0))
                             .map((m) => {
                               const is2025 = m.edition_identifier === '2025';
                               const rawCode = m.category_identifier || '';
@@ -841,14 +840,6 @@ export const FindingsTab: React.FC<FindingsTabProps> = ({
                                 </span>
                               );
                             })}
-                          {(finding.category_mappings || []).length > 2 && (
-                            <span
-                              className="text-[9px] text-slate-500 dark:text-slate-400 font-sans self-center font-medium cursor-default"
-                              title={(finding.category_mappings || []).slice(2).map(m => m.category_identifier).join(', ')}
-                            >
-                              +{(finding.category_mappings || []).length - 2} more
-                            </span>
-                          )}
                         </div>
                       </td>
 

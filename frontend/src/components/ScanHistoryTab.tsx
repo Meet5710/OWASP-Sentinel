@@ -22,7 +22,7 @@ import {
 import { api } from '../services/api';
 import type { AuthorizedAsset } from '../types/api';
 import type { ActiveTab } from './Sidebar';
-import { formatExactDateTime, formatRelativeTime } from '../utils/formatters';
+import { formatExactDateTime, formatRelativeTime, formatDuration } from '../utils/formatters';
 import {
   type KaliToolHistoryEntry,
   type OwaspV2ScanSummary,
@@ -626,7 +626,7 @@ export const ScanHistoryTab: React.FC<ScanHistoryTabProps> = ({
                           Started {formatRelativeTime(scan.created_at)} (
                           {formatExactDateTime(scan.created_at)})
                         </span>
-                        <span>Duration: {Number(scan.duration_seconds || 0).toFixed(1)}s</span>
+                        <span>Duration: {formatDuration(scan.duration_seconds)}</span>
                         {active && scan.current_phase && (
                           <span className="text-indigo-500 dark:text-indigo-300 font-medium">
                             Phase {scan.current_phase_number || 1}: {scan.current_phase}
@@ -791,7 +791,7 @@ export const ScanHistoryTab: React.FC<ScanHistoryTabProps> = ({
                                 P{tool.phase_number}: {tool.phase_name}
                               </div>
                               <div className="flex items-center justify-between text-[10px] text-slate-400 font-mono">
-                                <span>{Number(tool.duration_seconds || 0).toFixed(1)}s</span>
+                                <span>{formatDuration(tool.duration_seconds)}</span>
                                 <span>
                                   {tool.findings_extracted > 0
                                     ? `${tool.findings_extracted} findings`
@@ -880,7 +880,7 @@ export const ScanHistoryTab: React.FC<ScanHistoryTabProps> = ({
                       {(h.outputLineCount || 0).toLocaleString()} lines
                     </span>
                   )}
-                  <span className="font-mono">{h.elapsed.toFixed(1)}s</span>
+                  <span className="font-mono">{formatDuration(h.elapsed)}</span>
                   <span>{formatExactDateTime(h.timestamp)}</span>
                 </div>
               </div>

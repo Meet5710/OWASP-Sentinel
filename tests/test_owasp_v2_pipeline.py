@@ -842,3 +842,34 @@ def test_subfinder_unlimited_100k_output_and_parser(client):
         body = poll_r.json()
         assert len(body["output"].splitlines()) == 120_000
         assert body["findings_preview"][0]["title"] == "Subfinder Discovered 120,000 Subdomain(s)"
+
+
+def test_testssl_clean_title_cves_remediation_and_unique_owasp_justifications():
+    """Verify testssl excludes 'not vulnerable', puts CVEs/checks in evidence, populates remediation, and produces distinct OWASP 2003-2025 justifications."""
+    from app.services.owasp_v2.owasp_mapper import classify_verified_finding
+
+    sample = (
+        " Heartbleed (CVE-2014-0160)                not vulnerable (OK)\n"
+        " CCS (CVE-2014-0224)                       VULNERABLE (NOT ok)\n"
+        " POODLE, SSL (CVE-2014-3566)               VULNERABLE (NOT ok)\n"
+        " SWEET32 (CVE-2016-2183, CVE-2016-6329)    not vulnerable (OK)\n"
+    )
+    parsed = parse_tool_output("testssl.sh", sample, "https://example.org", "exec-tls-1")
+    assert len(parsed) == 1
+    f = parsed[0]
+    assert f.title == "TLS/SSL Cryptographic Vulnerabilities"
+    assert "HEARTBLEED" not in f.title and "CCS" not in f.title
+    assert f.evidence["vulnerabilities"] == ["CCS", "POODLE"]
+    assert "CVE-2014-0224" in f.cve_ids and "CVE-2014-3566" in f.cve_ids
+    assert "CVE-2014-0160" not in f.cve_ids
+    assert "TLS 1.2" in f.remediation
+
+    cls = classify_verified_finding(
+        technical_issue_type=f.technical_issue_type,
+        issue_category=f.issue_category,
+        title=f.title,
+        description=f.description,
+        contributing_tools=["testssl.sh"],
+    )
+    justs = [em.justification for em in cls.edition_mappings]
+    assert len(justs) >= 5 and len(set(justs)) == len(justs)

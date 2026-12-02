@@ -78,6 +78,10 @@ export function cleanBugTitle(title: string | undefined | null): string {
   return title
     .replace(/^Kali Practice Scripts?:\s*/i, '')
     .replace(/\s*\([^)]*\.py[^)]*\)$/i, '')
+    .replace(
+      /\s*\(\s*(?:HEARTBLEED|CCS|TICKETBLEED|ROBOT|SWEET32|POODLE|BEAST|CRIME|BREACH|FREAK|LOGJAM|DROWN)(?:\s*,\s*(?:HEARTBLEED|CCS|TICKETBLEED|ROBOT|SWEET32|POODLE|BEAST|CRIME|BREACH|FREAK|LOGJAM|DROWN))*\s*\)\s*$/i,
+      ''
+    )
     .trim();
 }
 
@@ -175,6 +179,30 @@ export function getVulnerableEndpointUrl(finding?: any | null, asset?: any | nul
   }
 
   return baseOrigin;
+}
+
+/**
+ * Formats a duration in seconds into a natural human-readable string:
+ * e.g. "45.2s", "5m 12s", "1h 59m 32s", "1d 2h 15m".
+ */
+export function formatDuration(seconds: number | undefined | null): string {
+  const s = Number(seconds || 0);
+  if (!Number.isFinite(s) || s <= 0) return '0.0s';
+  if (s < 60) return `${s.toFixed(1)}s`;
+
+  const totalSec = Math.round(s);
+  const days = Math.floor(totalSec / 86400);
+  const hours = Math.floor((totalSec % 86400) / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+
+  if (days > 0) {
+    return `${days}d ${hours}h ${mins}m`;
+  }
+  if (hours > 0) {
+    return `${hours}h ${mins}m ${secs}s`;
+  }
+  return `${mins}m ${secs}s`;
 }
 
 

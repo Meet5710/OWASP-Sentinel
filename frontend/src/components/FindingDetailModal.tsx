@@ -153,6 +153,133 @@ function getSeverityBadge(sev: string): string {
   }
 }
 
+function getFindingGuidance(finding: Finding, ev: Record<string, any>) {
+  const key = (finding.technical_issue_type || '').toUpperCase();
+  const titleLower = (finding.title || '').toLowerCase();
+
+  if (key.includes('TLS') || key.includes('CRYPTO') || titleLower.includes('tls/ssl')) {
+    return {
+      remediation:
+        '1. Disable legacy SSL/TLS protocols (SSLv2, SSLv3, TLS 1.0, TLS 1.1) and enforce TLS 1.2 / TLS 1.3 only.\n' +
+        '2. Remove weak/export/64-bit cipher suites (RC4, 3DES, DES, EXPORT, NULL) and disable TLS compression.\n' +
+        '3. Patch OpenSSL/TLS termination software on edge proxies and rotate private keys/certificates if memory-disclosure flaws (e.g., Heartbleed) were present.',
+      consequences:
+        'Passive or active network attackers can downgrade TLS handshakes, decrypt HTTPS sessions in transit, hijack authenticated session cookies/tokens, or extract server private keys and sensitive memory.',
+      supplyChainSteps: [
+        '1. Reconnaissance & Downgrade Probe: Attacker fingerprints TLS ciphers/protocols and identifies weak/deprecated handshake support.',
+        '2. Traffic Interception (MitM): On shared Wi-Fi, ISP, or compromised upstream transit, attacker downgrades or decrypts client-server TLS traffic.',
+        '3. Credential & Session Harvesting: Attacker captures OAuth bearer tokens, admin cookies, or API keys from decrypted payloads.',
+        '4. Downstream / Supply-Chain Pivot: Stolen API tokens or service credentials are replayed against CI/CD webhooks, third-party SaaS integrations, and backend microservices.',
+      ],
+    };
+  }
+
+  if (key.includes('SQL') || key.includes('XSS') || key.includes('INJECTION') || key.includes('COMMIX')) {
+    return {
+      remediation:
+        '1. Use parameterized queries / prepared statements for all database calls.\n' +
+        '2. Apply strict context-aware output encoding and Content-Security-Policy (CSP) headers.\n' +
+        '3. Enforce server-side input validation with allowlists and least-privilege DB/service accounts.',
+      consequences:
+        'Attackers can extract entire databases, execute arbitrary JavaScript in victim browsers, bypass authentication, or achieve remote code execution on application servers.',
+      supplyChainSteps: [
+        '1. Entry Discovery: Attacker enumerates injectable query parameters, headers, or form inputs.',
+        '2. Payload Exploitation: Attacker injects SQL/XSS/command payloads to dump credentials or steal admin session tokens.',
+        '3. Persistence & Lateral Pivot: Compromised admin accounts or DB secrets grant access to internal APIs and connected vendor integrations.',
+        '4. Supply-Chain Abuse: Attacker tampers with stored content, build configs, or downstream customer data served by the application.',
+      ],
+    };
+  }
+
+  if (key.includes('CSRF') || key.includes('XSRF')) {
+    return {
+      remediation:
+        '1. Enforce unpredictable per-session anti-CSRF tokens on all state-changing requests (POST/PUT/DELETE).\n' +
+        '2. Set SameSite=Lax or SameSite=Strict on session cookies and validate Origin/Referer headers server-side.',
+      consequences:
+        'An attacker can trick authenticated users or administrators into executing unintended state-changing actions (account takeover, privilege changes, API key creation) without their knowledge.',
+      supplyChainSteps: [
+        '1. Form/Endpoint Enumeration: Attacker identifies state-changing endpoints lacking anti-CSRF tokens.',
+        '2. Weaponized Lure: Attacker hosts a crafted auto-submitting form/page on an external domain.',
+        '3. Victim Execution: Logged-in admin or developer visits the lure, silently triggering authorized backend actions.',
+        '4. Downstream Compromise: Forged admin actions add rogue users, webhooks, or API keys into downstream integrations.',
+      ],
+    };
+  }
+
+  if (key.includes('SSRF') || key.includes('CORS') || key.includes('ACCESS') || key.includes('OPEN_REDIRECT')) {
+    return {
+      remediation:
+        '1. Enforce server-side allowlists for outbound URL fetches and block private/loopback/cloud metadata IPs (169.254.169.254).\n' +
+        '2. Restrict CORS Access-Control-Allow-Origin to explicitly trusted origins and enforce RBAC checks on every endpoint.',
+      consequences:
+        'Attackers can pivot into internal cloud metadata/microservices, exfiltrate IAM credentials, or bypass cross-origin access controls.',
+      supplyChainSteps: [
+        '1. Vector Identification: Attacker locates URL-fetching parameters, permissive CORS, or unprotected routes.',
+        '2. Internal Probing: Attacker targets cloud metadata (169.254.169.254) or internal service ports.',
+        '3. Credential Extraction: Temporary IAM/service role keys or internal tokens are retrieved.',
+        '4. Supply-Chain Lateral Movement: Stolen cloud/service credentials expose storage buckets, container registries, or CI pipelines.',
+      ],
+    };
+  }
+
+  if (key.includes('AMASS') || key.includes('SUBFINDER') || key.includes('RECON') || ev.discovered_hostnames) {
+    return {
+      remediation:
+        '1. Decommission stale/unused DNS records and verify CNAME targets to prevent subdomain takeover.\n' +
+        '2. Restrict staging/admin/internal subdomains behind VPN/Zero-Trust access and audit exposed services.',
+      consequences:
+        'Exposed or dangling subdomains expand the external attack surface, enabling phishing, subdomain takeover, or discovery of unpatched staging/admin panels.',
+      supplyChainSteps: [
+        '1. Asset Enumeration: Attacker maps all live and dangling subdomains via DNS/CT logs.',
+        '2. Surface Triage: Attacker probes discovered hosts for unpatched staging apps, exposed dev portals, or unclaimed SaaS CNAMEs.',
+        '3. Takeover / Foothold: Claiming a dangling CNAME or exploiting an unhardened subdomain under the trusted parent domain.',
+        '4. Trust & Cookie Abuse: Malicious content on the compromised subdomain steals parent-domain scoped cookies or tricks partners.',
+      ],
+    };
+  }
+
+  return {
+    remediation:
+      '1. Review the verified tool evidence and restrict/harden the affected endpoint or configuration.\n' +
+      '2. Apply vendor security patches, enforce least privilege, and re-run verification to confirm mitigation.',
+    consequences:
+      'Leaving this weakness unresolved increases exposure to unauthorized access, configuration abuse, or chained exploitation against adjacent services.',
+    supplyChainSteps: [
+      '1. Discovery: Attacker identifies the exposed configuration, service banner, or vulnerable component.',
+      '2. Weaponization: Attacker pairs the observation with known CVEs, default credentials, or misconfigured endpoints.',
+      '3. Initial Foothold: Attacker gains unauthorized read/write access or leaks environment metadata.',
+      '4. Downstream Impact: Exposed tokens, dependencies, or service endpoints are leveraged against connected APIs and partner workflows.',
+    ],
+  };
+}
+
+const TLS_VULN_CVE_MAP: Record<string, string> = {
+  HEARTBLEED: 'CVE-2014-0160',
+  CCS: 'CVE-2014-0224',
+  TICKETBLEED: 'CVE-2016-9244',
+  ROBOT: 'CVE-2019-1559',
+  SWEET32: 'CVE-2016-2183',
+  POODLE: 'CVE-2014-3566',
+  BEAST: 'CVE-2011-3389',
+  CRIME: 'CVE-2012-4929',
+  BREACH: 'CVE-2013-3587',
+  FREAK: 'CVE-2015-0204',
+  LOGJAM: 'CVE-2015-4000',
+  DROWN: 'CVE-2016-0800',
+};
+
+const OWASP_EDITION_NOTES: Record<string, string> = {
+  '2025': 'Evaluated under OWASP Top 10:2025 current risk taxonomy and modern cloud/API threat posture.',
+  '2021': 'Mapped under OWASP Top 10:2021 structural model (post-consolidation of exposure & design categories).',
+  '2017': 'Mapped under OWASP Top 10:2017 baseline (prior to 2021 category restructuring).',
+  '2013': 'Mapped under OWASP Top 10:2013 enterprise web security benchmark.',
+  '2010': 'Mapped under OWASP Top 10:2010 legacy classification.',
+  '2007': 'Mapped under OWASP Top 10:2007 legacy baseline.',
+  '2004': 'Mapped under OWASP Top 10:2004 early web application taxonomy.',
+  '2003': 'Mapped under inaugural OWASP Top 10:2003 standard for cross-decade compliance lineage.',
+};
+
 function getToolStatusPill(status?: string): string {
   switch (status) {
     case 'COMPLETED':
@@ -184,8 +311,7 @@ export const FindingDetailModal: React.FC<FindingDetailModalProps> = ({
   const [evidenceError, setEvidenceError] = useState<string | null>(null);
   const [selectedToolIdx, setSelectedToolIdx] = useState(0);
   const [outputSearch, setOutputSearch] = useState('');
-  const [showAllToolsScanned, setShowAllToolsScanned] = useState(false);
-  const [scanToolsFilter, setScanToolsFilter] = useState<'ALL' | 'COMPLETED' | 'HITS' | 'SKIPPED' | 'FAILED'>('ALL');
+  const [showVerifyingTools, setShowVerifyingTools] = useState(false);
   const [showRawJson, setShowRawJson] = useState(false);
 
   useEffect(() => {
@@ -266,28 +392,49 @@ export const FindingDetailModal: React.FC<FindingDetailModalProps> = ({
     return [];
   }, [bundle, ev, contributingTools, asset]);
 
-  const toolsScanned: ScannedToolSummary[] = useMemo(() => {
-    if (bundle?.tools_scanned?.length) return bundle.tools_scanned;
-    if (Array.isArray(ev.tools_scanned)) return ev.tools_scanned;
-    return [];
-  }, [bundle, ev.tools_scanned]);
-
-  const filteredToolsScanned = useMemo(() => {
-    return toolsScanned.filter((t) => {
-      if (scanToolsFilter === 'COMPLETED') return t.status === 'COMPLETED';
-      if (scanToolsFilter === 'HITS') return (t.findings_extracted || 0) > 0;
-      if (scanToolsFilter === 'SKIPPED') return t.status === 'SKIPPED';
-      if (scanToolsFilter === 'FAILED') return t.status === 'FAILED' || t.status === 'TIMEOUT';
-      return true;
-    });
-  }, [toolsScanned, scanToolsFilter]);
+  const verifyingToolsSummary: ScannedToolSummary[] = useMemo(() => {
+    const rawScanned: ScannedToolSummary[] = bundle?.tools_scanned?.length
+      ? bundle.tools_scanned
+      : Array.isArray(ev.tools_scanned)
+      ? ev.tools_scanned
+      : [];
+    const contribSet = new Set(contributingTools.map((t) => t.trim().toLowerCase()));
+    const matched = rawScanned.filter((t) => contribSet.has((t.tool_name || '').trim().toLowerCase()));
+    if (matched.length > 0) return matched;
+    return toolRecords.map((rec) => ({
+      tool_name: rec.tool_name,
+      phase_number: Number(rec.phase_number || 0),
+      phase_name: rec.phase_name || rec.category || 'Verification',
+      status: rec.status || 'COMPLETED',
+      duration_seconds: Number(rec.duration_seconds || 0),
+      findings_extracted: 1,
+    }));
+  }, [bundle?.tools_scanned, ev.tools_scanned, contributingTools, toolRecords]);
 
   if (!finding) return null;
 
+  // Extract TLS check names from legacy DB titles before cleanBugTitle strips them,
+  // keeping them inside Evidence & CVEs while the main header stays clean.
   const displayTitle = cleanBugTitle(finding.title);
+  const tlsParenMatch = (finding.title || '').match(/^(.+?)\s*\(([A-Z0-9,\s]+)\)\s*$/);
+  const titleVulnTokens = tlsParenMatch
+    ? tlsParenMatch[2]
+        .split(',')
+        .map((s) => s.trim().toUpperCase())
+        .filter((s) => Boolean(TLS_VULN_CVE_MAP[s]))
+    : [];
+
   const activeRecord = toolRecords[selectedToolIdx] || toolRecords[0] || null;
-  const cves: string[] = bundle?.cves || ev.cves || [];
+  const evVulns: string[] = Array.isArray(ev.vulnerabilities)
+    ? ev.vulnerabilities.map((v: any) => String(v).toUpperCase())
+    : titleVulnTokens;
+  const derivedTlsCves = evVulns.map((v) => TLS_VULN_CVE_MAP[v]).filter(Boolean);
+  const cves: string[] = Array.from(
+    new Set([...(bundle?.cves || ev.cves || []), ...derivedTlsCves])
+  );
   const cwes: string[] = bundle?.cwes || ev.cwes || [];
+  const guidance = getFindingGuidance(finding, ev);
+  const remediationText = (finding.remediation_recommendations || '').trim() || guidance.remediation;
   const resolvedIp =
     bundle?.target?.resolved_ips?.[0] ||
     asset?.resolved_ips?.[0] ||
@@ -301,6 +448,14 @@ export const FindingDetailModal: React.FC<FindingDetailModalProps> = ({
     '';
 
   const structuredFacts: Array<{ label: string; value: string }> = [];
+  if (evVulns.length > 0) {
+    structuredFacts.push({
+      label: 'Detected Cryptographic Checks & CVEs',
+      value: evVulns
+        .map((v) => (TLS_VULN_CVE_MAP[v] ? `${v} (${TLS_VULN_CVE_MAP[v]})` : v))
+        .join('\n'),
+    });
+  }
   if (ev.template_id) structuredFacts.push({ label: 'Template / Rule', value: String(ev.template_id) });
   if (ev.nse_script) structuredFacts.push({ label: 'NSE Script', value: String(ev.nse_script) });
   if (ev.observed_value) structuredFacts.push({ label: 'Observed Value', value: String(ev.observed_value) });
@@ -444,9 +599,10 @@ export const FindingDetailModal: React.FC<FindingDetailModalProps> = ({
                 ['sec-summary', 'Verification Proof'],
                 ['sec-urls', `Affected URLs (${affectedUrls.length})`],
                 ['sec-tools', `Tool Outputs (${toolRecords.length})`],
-                ['sec-scan-tools', `Tools Scanned (${toolsScanned.length})`],
+                ['sec-scan-tools', `Verifying Tools (${verifyingToolsSummary.length})`],
                 ['sec-owasp', 'OWASP Mapping'],
                 ['sec-remediation', 'Remediation'],
+                ['sec-caution', 'Caution & Attack Path'],
                 ['sec-lifecycle', 'Status'],
               ].map(([id, label]) => (
                 <button
@@ -808,8 +964,8 @@ export const FindingDetailModal: React.FC<FindingDetailModalProps> = ({
             )}
           </div>
 
-          {/* 4. Complete Tools Scanned Audit Context */}
-          {toolsScanned.length > 0 && (
+          {/* 4. Tools That Verified This Vulnerability */}
+          {verifyingToolsSummary.length > 0 && (
             <div
               id="sec-scan-tools"
               className="border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-slate-900/40 rounded-2xl p-4 space-y-3"
@@ -818,80 +974,54 @@ export const FindingDetailModal: React.FC<FindingDetailModalProps> = ({
                 <div>
                   <h3 className="text-xs font-bold uppercase tracking-wider text-slate-800 dark:text-slate-200 flex items-center space-x-2">
                     <Layers className="w-4 h-4 text-indigo-500" />
-                    <span>All Tools Scanned in Assessment ({toolsScanned.length})</span>
+                    <span>Tools That Verified This Vulnerability ({verifyingToolsSummary.length})</span>
                   </h3>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                    {toolsScanned.filter((t) => t.status === 'COMPLETED').length} completed &bull;{' '}
-                    {toolsScanned.filter((t) => (t.findings_extracted || 0) > 0).length} reported hits &bull;{' '}
-                    {toolsScanned.filter((t) => t.status === 'SKIPPED').length} skipped &bull;{' '}
-                    {toolsScanned.filter((t) => t.status === 'FAILED' || t.status === 'TIMEOUT').length} failed/timeout
+                    {verifyingToolsSummary.map((t) => t.tool_name).join(', ')}
                   </p>
                 </div>
                 <button
                   type="button"
-                  onClick={() => setShowAllToolsScanned((p) => !p)}
+                  onClick={() => setShowVerifyingTools((p) => !p)}
                   className="px-3 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-white/10 text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center space-x-1.5 cursor-pointer"
                 >
-                  <span>{showAllToolsScanned ? 'Collapse Scan Matrix' : 'Expand All Scanned Tools'}</span>
-                  {showAllToolsScanned ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                  <span>{showVerifyingTools ? 'Collapse Verifying Tools' : 'Expand Verifying Tools'}</span>
+                  {showVerifyingTools ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
                 </button>
               </div>
 
-              {showAllToolsScanned && (
-                <div className="space-y-2.5">
-                  <div className="flex flex-wrap gap-1.5">
-                    {(['ALL', 'HITS', 'COMPLETED', 'SKIPPED', 'FAILED'] as const).map((fKey) => (
-                      <button
-                        key={fKey}
-                        type="button"
-                        onClick={() => setScanToolsFilter(fKey)}
-                        className={`px-2.5 py-1 rounded-lg text-[10px] font-mono font-bold border cursor-pointer ${
-                          scanToolsFilter === fKey
-                            ? 'bg-indigo-600 text-white border-indigo-500'
-                            : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-white/10'
-                        }`}
-                      >
-                        {fKey}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="max-h-64 overflow-y-auto rounded-xl border border-slate-200 dark:border-white/10 divide-y divide-slate-200 dark:divide-white/[0.06] bg-white dark:bg-slate-950/60 text-xs font-mono">
-                    {filteredToolsScanned.map((t, i) => (
-                      <div key={`${t.tool_name}-${i}`} className="px-3 py-2 flex items-center justify-between gap-2">
-                        <div className="flex items-center space-x-2 min-w-0">
-                          {t.status === 'COMPLETED' ? (
-                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-                          ) : t.status === 'SKIPPED' ? (
-                            <SkipForward className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                          ) : (
-                            <XCircle className="w-3.5 h-3.5 text-rose-500 shrink-0" />
-                          )}
-                          <span className="font-bold text-slate-900 dark:text-white">{t.tool_name}</span>
-                          <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                            P{t.phase_number}: {t.phase_name}
-                            {t.skip_reason ? ` — ${t.skip_reason}` : ''}
-                          </span>
-                        </div>
-                        <div className="flex items-center space-x-2 shrink-0">
-                          {t.findings_extracted > 0 && (
-                            <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-600 dark:text-rose-300 text-[10px] font-bold">
-                              {t.findings_extracted} hits
-                            </span>
-                          )}
-                          <span
-                            className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${getToolStatusPill(
-                              t.status
-                            )}`}
-                          >
-                            {t.status}
-                          </span>
-                          <span className="text-[11px] text-slate-400">
-                            {Number(t.duration_seconds || 0).toFixed(1)}s
-                          </span>
-                        </div>
+              {showVerifyingTools && (
+                <div className="max-h-64 overflow-y-auto rounded-xl border border-slate-200 dark:border-white/10 divide-y divide-slate-200 dark:divide-white/[0.06] bg-white dark:bg-slate-950/60 text-xs font-mono">
+                  {verifyingToolsSummary.map((t, i) => (
+                    <div key={`${t.tool_name}-${i}`} className="px-3 py-2 flex items-center justify-between gap-2">
+                      <div className="flex items-center space-x-2 min-w-0">
+                        {t.status === 'COMPLETED' ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                        ) : t.status === 'SKIPPED' ? (
+                          <SkipForward className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        ) : (
+                          <XCircle className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                        )}
+                        <span className="font-bold text-slate-900 dark:text-white">{t.tool_name}</span>
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          {t.phase_number ? `P${t.phase_number}: ${t.phase_name}` : t.phase_name}
+                        </span>
                       </div>
-                    ))}
-                  </div>
+                      <div className="flex items-center space-x-2 shrink-0">
+                        {t.findings_extracted > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-600 dark:text-rose-300 text-[10px] font-bold">
+                            {t.findings_extracted} hits
+                          </span>
+                        )}
+                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${getToolStatusPill(t.status)}`}>
+                          {t.status}
+                        </span>
+                        <span className="text-[11px] text-slate-400">
+                          {Number(t.duration_seconds || 0).toFixed(1)}s
+                        </span>
+                      </div>
+                    </div>
+                  ))}
                 </div>
               )}
             </div>
@@ -904,24 +1034,37 @@ export const FindingDetailModal: React.FC<FindingDetailModalProps> = ({
               <span>OWASP Top 10 (2003–2025) Classifications &amp; Justifications</span>
             </h3>
             <div className="space-y-2">
-              {(finding.category_mappings || []).map((m) => (
-                <div
-                  key={m.id}
-                  className="bg-slate-50 dark:bg-slate-900/40 border border-slate-200 dark:border-white/[0.08] rounded-xl p-3 flex flex-col md:flex-row md:items-center justify-between gap-2"
-                >
-                  <div className="flex items-center space-x-2">
-                    <span className="px-2.5 py-1 rounded-md bg-indigo-100 dark:bg-indigo-500/20 text-indigo-800 dark:text-indigo-300 font-mono font-bold text-xs border border-indigo-300 dark:border-indigo-500/30">
-                      {m.category_identifier}
-                    </span>
-                    <span className="text-xs text-slate-500 dark:text-slate-400">
-                      OWASP Top 10 ({m.edition_identifier})
-                    </span>
-                  </div>
-                  <p className="text-xs text-slate-700 dark:text-slate-300 flex-1 md:text-right">
-                    {m.justification}
-                  </p>
-                </div>
-              ))}
+              {(() => {
+                const mappings = finding.category_mappings || [];
+                const uniqJusts = new Set(mappings.map((x) => (x.justification || '').trim()));
+                const allSame = mappings.length > 1 && uniqJusts.size <= 1;
+                return mappings.map((m) => {
+                  const edNote =
+                    OWASP_EDITION_NOTES[m.edition_identifier] ||
+                    `Mapped to OWASP Top 10 (${m.edition_identifier}).`;
+                  const shownJustification = allSame
+                    ? `Under OWASP Top 10 (${m.edition_identifier}), ${m.category_identifier} (${(m as any).category_title || displayTitle}) applies to '${displayTitle}' detected by ${contributingTools.join(', ') || 'automated scanner'}. ${edNote}`
+                    : m.justification;
+                  return (
+                    <div
+                      key={m.id}
+                      className="bg-slate-50 dark:bg-slate-900/40 border border-slate-200 dark:border-white/[0.08] rounded-xl p-3 flex flex-col md:flex-row md:items-center justify-between gap-2"
+                    >
+                      <div className="flex items-center space-x-2 shrink-0">
+                        <span className="px-2.5 py-1 rounded-md bg-indigo-100 dark:bg-indigo-500/20 text-indigo-800 dark:text-indigo-300 font-mono font-bold text-xs border border-indigo-300 dark:border-indigo-500/30">
+                          {m.category_identifier}
+                        </span>
+                        <span className="text-xs text-slate-500 dark:text-slate-400">
+                          OWASP Top 10 ({m.edition_identifier})
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-700 dark:text-slate-300 flex-1 md:text-right">
+                        {shownJustification}
+                      </p>
+                    </div>
+                  );
+                });
+              })()}
             </div>
 
             {ev.lineage_analysis && (
@@ -967,28 +1110,57 @@ export const FindingDetailModal: React.FC<FindingDetailModalProps> = ({
             )}
           </div>
 
-          {/* 6. Remediation Guidance */}
-          {finding.remediation_recommendations && (
-            <div
-              id="sec-remediation"
-              className="bg-indigo-50/70 dark:bg-indigo-950/25 border border-indigo-300 dark:border-indigo-500/35 rounded-2xl p-4 space-y-2"
-            >
-              <div className="flex items-center justify-between">
-                <div className="flex items-center space-x-2 text-indigo-800 dark:text-indigo-300 text-xs font-bold uppercase">
-                  <Shield className="w-4 h-4" />
-                  <span>Remediation Guidance</span>
-                </div>
-                <CopyButton
-                  text={finding.remediation_recommendations}
-                  label="Copy Remediation"
-                  className="bg-indigo-500/15 text-indigo-700 dark:text-indigo-300"
-                />
+          {/* 5. Remediation Guidance */}
+          <div
+            id="sec-remediation"
+            className="bg-indigo-50/70 dark:bg-indigo-950/25 border border-indigo-300 dark:border-indigo-500/35 rounded-2xl p-4 space-y-2"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center space-x-2 text-indigo-800 dark:text-indigo-300 text-xs font-bold uppercase">
+                <Shield className="w-4 h-4" />
+                <span>Remediation Guidance</span>
               </div>
-              <p className="text-xs text-slate-700 dark:text-slate-200 leading-relaxed whitespace-pre-wrap">
-                {finding.remediation_recommendations}
+              <CopyButton
+                text={remediationText}
+                label="Copy Remediation"
+                className="bg-indigo-500/15 text-indigo-700 dark:text-indigo-300"
+              />
+            </div>
+            <p className="text-xs text-slate-700 dark:text-slate-200 leading-relaxed whitespace-pre-wrap">
+              {remediationText}
+            </p>
+          </div>
+
+          {/* 6. Caution: Consequences if Unresolved & Attacker Supply-Chain Steps */}
+          <div
+            id="sec-caution"
+            className="bg-amber-50/80 dark:bg-amber-950/20 border border-amber-300 dark:border-amber-500/35 rounded-2xl p-4 space-y-3"
+          >
+            <div className="flex items-center space-x-2 text-amber-800 dark:text-amber-300 text-xs font-bold uppercase tracking-wider">
+              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span>Caution — Unresolved Consequences &amp; Attacker Supply-Chain Path</span>
+            </div>
+            <div className="space-y-1">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-rose-700 dark:text-rose-300">
+                Consequences if Not Resolved
+              </div>
+              <p className="text-xs text-slate-700 dark:text-slate-200 leading-relaxed">
+                {guidance.consequences}
               </p>
             </div>
-          )}
+            <div className="space-y-1.5 pt-2 border-t border-amber-200/80 dark:border-amber-500/20">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
+                Attacker Exploitation &amp; Supply-Chain Steps
+              </div>
+              <ol className="space-y-1 text-xs text-slate-700 dark:text-slate-200 font-mono">
+                {guidance.supplyChainSteps.map((step, i) => (
+                  <li key={i} className="leading-relaxed">
+                    {step}
+                  </li>
+                ))}
+              </ol>
+            </div>
+          </div>
 
           {/* 7. Status Transition Audit & Form */}
           <div id="sec-lifecycle" className="space-y-4">

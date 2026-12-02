@@ -442,6 +442,22 @@ def parse_commix(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
     return findings
 
 
+_TLS_VULN_CVES: dict[str, str] = {
+    "HEARTBLEED": "CVE-2014-0160",
+    "CCS": "CVE-2014-0224",
+    "TICKETBLEED": "CVE-2016-9244",
+    "ROBOT": "CVE-2019-1559",
+    "SWEET32": "CVE-2016-2183",
+    "POODLE": "CVE-2014-3566",
+    "BEAST": "CVE-2011-3389",
+    "CRIME": "CVE-2012-4929",
+    "BREACH": "CVE-2013-3587",
+    "FREAK": "CVE-2015-0204",
+    "LOGJAM": "CVE-2015-4000",
+    "DROWN": "CVE-2016-0800",
+}
+
+
 def parse_testssl(output: str, target: str, exec_id: str) -> list[ParsedFinding]:
     findings: list[ParsedFinding] = []
     if not output.strip():
@@ -449,17 +465,32 @@ def parse_testssl(output: str, target: str, exec_id: str) -> list[ParsedFinding]
     lower = output.lower()
 
     vulns: list[str] = []
+    vuln_cves: list[str] = []
     for name in ("heartbleed", "ccs", "ticketbleed", "robot", "sweet32", "poodle", "beast", "crime", "breach", "freak", "logjam", "drown"):
-        if re.search(rf"\b{name}\b[^\n]*\bVULNERABLE\b", output, re.IGNORECASE):
-            vulns.append(name.upper())
+        if re.search(rf"\b{name}\b[^\n]*(?<!not\s)\bVULNERABLE\b", output, re.IGNORECASE):
+            upper_name = name.upper()
+            vulns.append(upper_name)
+            cve = _TLS_VULN_CVES.get(upper_name)
+            if cve and cve not in vuln_cves:
+                vuln_cves.append(cve)
     if vulns:
         findings.append(ParsedFinding(
             tool_name="testssl.sh", tool_execution_id=exec_id,
             technical_issue_type="TLS_CRYPTOGRAPHIC_VULNERABILITIES", issue_category="cryptographic",
-            title=f"TLS/SSL Cryptographic Vulnerabilities ({', '.join(vulns)})",
-            description=f"testssl.sh verified vulnerable TLS behavior for: {', '.join(vulns)}.",
+            title="TLS/SSL Cryptographic Vulnerabilities",
+            description=f"testssl.sh verified vulnerable TLS/SSL cryptographic behavior across {len(vulns)} check(s): {', '.join(vulns)}.",
             severity="HIGH", initial_confidence="CONFIRMED",
-            evidence={"vulnerabilities": vulns}, cwe_ids=["CWE-326", "CWE-327"],
+            evidence={
+                "vulnerabilities": vulns,
+                "vulnerability_cves": {v: _TLS_VULN_CVES.get(v, "") for v in vulns if _TLS_VULN_CVES.get(v)},
+            },
+            cve_ids=vuln_cves,
+            cwe_ids=["CWE-326", "CWE-327"],
+            remediation=(
+                "1. Disable SSLv2, SSLv3, TLS 1.0, and TLS 1.1; enforce TLS 1.2 and TLS 1.3 only.\n"
+                "2. Disable weak/export/64-bit ciphers (RC4, 3DES, DES, EXPORT, NULL) and TLS compression.\n"
+                "3. Patch OpenSSL / TLS termination libraries (nginx, Apache, load balancers) and rotate potentially exposed keys/certificates."
+            ),
         ))
 
     deprecated: list[str] = []

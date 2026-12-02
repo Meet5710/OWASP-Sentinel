@@ -58,6 +58,38 @@ class OWASPClassificationResult:
     historical_evolution: list[dict[str, str]] = field(default_factory=list)
 
 
+_EDITION_CONTEXT: dict[str, str] = {
+    "2025": "Evaluated against OWASP Top 10:2025 current risk taxonomy and modern cloud/API threat posture.",
+    "2021": "Mapped to OWASP Top 10:2021 structural model (introducing Insecure Design & SSRF as dedicated categories).",
+    "2017": "Mapped to OWASP Top 10:2017 baseline (prior to 2021 category consolidation of Data Exposure & Access Control).",
+    "2013": "Mapped to OWASP Top 10:2013 historical standard for enterprise web security benchmarking.",
+    "2010": "Mapped to OWASP Top 10:2010 legacy classification (tracking early CSRF, injection, and transport flaws).",
+    "2007": "Mapped to OWASP Top 10:2007 legacy baseline (pre-merge insecure communications and cryptographic storage).",
+    "2004": "Mapped to OWASP Top 10:2004 early web application flaw classification.",
+    "2003": "Mapped to the inaugural OWASP Top 10:2003 standard for cross-decade compliance lineage.",
+}
+
+
+def _build_edition_justification(
+    edition: str,
+    c_code: str,
+    c_title: str,
+    title: str,
+    description: str,
+    contributing_tools: list[str],
+    detection_mode: str,
+    theme_name: str,
+) -> str:
+    """Produce a distinct, edition-specific classification justification."""
+    tools_str = ", ".join(contributing_tools) if contributing_tools else "automated scanner"
+    ed_note = _EDITION_CONTEXT.get(edition, f"Mapped to OWASP Top 10 ({edition}).")
+    return (
+        f"[{detection_mode}] Under OWASP Top 10 ({edition}), {c_code} ({c_title}) applies because "
+        f"'{title}' exhibits {theme_name.lower()} indicators observed by {tools_str}. "
+        f"{ed_note} ({description[:140].rstrip('.')}.)"
+    )
+
+
 def classify_verified_finding(
     technical_issue_type: str,
     issue_category: str,
@@ -136,10 +168,15 @@ def classify_verified_finding(
                     edition=edition,
                     category_code=c_code,
                     category_title=c_title,
-                    justification=(
-                        f"[{detection_mode}] {title} — {description[:180]}. "
-                        f"Evidence observed by {', '.join(contributing_tools)}. "
-                        f"{lineage['lineage_rationale']}"
+                    justification=_build_edition_justification(
+                        edition=edition,
+                        c_code=c_code,
+                        c_title=c_title,
+                        title=title,
+                        description=description,
+                        contributing_tools=contributing_tools,
+                        detection_mode=detection_mode,
+                        theme_name=lineage["theme_name"],
                     ),
                     detection_mode=detection_mode,
                 )
